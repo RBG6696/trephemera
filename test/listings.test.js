@@ -249,3 +249,18 @@ test('previews and hidden records upload nothing', async () => {
     await visits(2);
     assert.equal(copies, 0);
 });
+test('photos copied earlier get their eBay address back, without uploads', async () => {
+    sales(0);
+    const url = 'https://x.public.blob.vercel-storage.com/a/0.jpeg';
+    for (const id of ['7700', '7701']) store.set(`sold:item:v1|${id}|0`, { itemId: `v1|${id}|0`, title: id, sold: true, image: { imageUrl: url } });
+    sets.set('sold:index:new', new Set(['v1|7700|0', 'v1|7701|0']));
+    world.details[7700] = { ...newItems[0], id: '7700' };
+    await visits(4);
+    const sold = (await get()).json.filter(i => i.sold);
+    assert.deepEqual(sold.map(i => i.image.imageUrl), [url, url]);
+    assert.match(sold[0].image.ebayUrl, /ebayimg.*7700/);
+    assert.equal(sold[1].image.ebayUrl, undefined);
+    assert.equal(copies, 0);
+    // The one that eBay no longer has is looked up twice, not on every refresh.
+    assert.equal(world.calls.filter(c => c.includes('legacy_item_id=7701')).length, 2);
+});

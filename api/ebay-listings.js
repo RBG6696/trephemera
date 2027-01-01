@@ -534,12 +534,7 @@ async function loadSoldItems(account, ebayHeaders, userToken, creds) {
     ]);
     const known = new Set(cached.map(i => legacyIdFromBrowseId(String(i.itemId))));
     const fresh = dedupeSoldById(live).filter(i => !known.has(String(i.itemId)));
-    // eBay's own address of the main photo, in case the stored copy can't be shown.
-    const ebayPhoto = new Map(live.map(i => [String(i.itemId), i.image?.imageUrl]));
-    const records = dedupeSoldById(cached).map(i => {
-        const ebayUrl = i.image?.ebayUrl || ebayPhoto.get(legacyIdFromBrowseId(String(i.itemId)));
-        return ebayUrl && isBlobUrl(i.image?.imageUrl) ? { ...i, image: { ...i.image, ebayUrl } } : i;
-    });
+    const records = dedupeSoldById(cached);
 
     // `shown` holds the item numbers on the site: other records need no photos.
     const save = async (shown) => {
@@ -554,6 +549,20 @@ async function loadSoldItems(account, ebayHeaders, userToken, creds) {
             .filter(i => photosToCopy(i).length && (i.photoTries || 0) < MAX_COPY_TRIES)
             .slice(0, MAX_IMAGE_COPIES);
         await mapLimit(waiting, 4, item => copyImagesToBlob(account, item));
+
+        // Photos copied by earlier versions of this site: find eBay's address of the
+        // main one again, in case the copy can't be shown. This uploads nothing.
+        const unlinked = records.filter(i => !waiting.includes(i))
+            .filter(i => shown.has(legacyIdFromBrowseId(String(i.itemId))))
+            .filter(i => isBlobUrl(i.image?.imageUrl) && !i.image.ebayUrl && (i.linkTries || 0) < MAX_COPY_TRIES)
+            .slice(0, MAX_ITEM_LOOKUPS);
+        const linked = await mapLimit(unlinked, 8, async (item) => {
+            const plain = { itemId: legacyIdFromBrowseId(String(item.itemId)) };
+            const found = await enrichSoldItem(account, plain, ebayHeaders, userToken, creds).catch(() => plain);
+            const ebayUrl = found.image?.imageUrl;
+            return { ...item, linkTries: (item.linkTries || 0) + 1, image: { ...item.image, ...(ebayUrl && { ebayUrl }) } };
+        });
+        await persistSoldItems(account, linked);
     };
     return { items: [...records, ...fresh], save };
 }
