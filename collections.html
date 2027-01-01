@@ -268,7 +268,9 @@
         .gallery-viewport { position:relative; flex:1; overflow:hidden; min-height:300px; touch-action:pan-y; cursor:pointer; }
         .gallery-track { display:flex; height:100%; transition:transform 0.4s cubic-bezier(0.25,0.46,0.45,0.94); }
         .gallery-slide { flex:0 0 100%; height:100%; display:flex; align-items:center; justify-content:center; position:relative; }
-        .gallery-slide img { width:100%; height:100%; object-fit:contain; pointer-events:none; }
+        .gallery-slide img { position:relative; width:100%; height:100%; object-fit:contain; pointer-events:none; }
+        /* The grid's photo, already loaded, shows until the sharper one covers it. */
+        .gallery-slide .gallery-under { position:absolute; inset:0; }
         .gallery-ph { width:100%; height:100%; display:flex; align-items:center; justify-content:center; background:linear-gradient(135deg,var(--navy),var(--navy-light)); }
         .gallery-arrow { position:absolute; top:50%; transform:translateY(-50%); z-index:5; width:40px; height:40px; background:rgba(10,21,32,0.7); border:1px solid rgba(196,154,108,0.3); border-radius:50%; cursor:pointer; display:flex; align-items:center; justify-content:center; transition:background 0.2s; }
         .gallery-arrow:hover { background:rgba(196,154,108,0.3); }
@@ -712,7 +714,7 @@ function appendBatch() {
             <div class="card-img-wrap">
                 ${soldBanner}
                 ${it.images.length
-                    ? `<img src="${ebayImg(it.images[0],500)}" class="card-img" alt="${brand} – ${title}" style="${imgFilter}" loading="lazy" decoding="async">`
+                    ? `<img ${photoAttrs(it.images[0])} src="${ebayImg(it.images[0],500)}" class="card-img" alt="${brand} – ${title}" style="${imgFilter}" loading="lazy" decoding="async">`
                     : `<div class="card-placeholder">${watchSVG(60)}</div>`}
                 <div class="card-cta" aria-hidden="true">View Details</div>
             </div>
@@ -853,7 +855,7 @@ function buildGallery(images) {
     const prev   = document.getElementById('g-prev');
     const next   = document.getElementById('g-next');
     track.innerHTML = gImgs.map((src, i) => src
-        ? `<div class="gallery-slide"><img src="${ebayImg(src,1600)}" alt="Product image ${i+1}" ${i===0?'fetchpriority="high"':'loading="lazy"'} decoding="async"></div>`
+        ? `<div class="gallery-slide">${i===0 && ebayImg(src,500)!==ebayImg(src,960) ? `<img class="gallery-under" ${photoAttrs(src)} src="${ebayImg(src,500)}" alt="">` : ''}<img ${photoAttrs(src)} src="${ebayImg(src,960)}" alt="Product image ${i+1}" ${i===0?'fetchpriority="high"':'loading="lazy"'} decoding="async"></div>`
         : `<div class="gallery-slide"><div class="gallery-ph">${watchSVG(90)}</div></div>`
     ).join('');
     track.style.transform = 'translateX(0)';
@@ -921,7 +923,8 @@ function updateLoupe(cx,cy) {
     left=Math.max(8,Math.min(left,window.innerWidth-lw-8));
     top=Math.max(8,Math.min(top,window.innerHeight-lh-8));
     lbLoupe.style.left=left+'px'; lbLoupe.style.top=top+'px';
-    lbLoupeImg.src=img.currentSrc||img.src;
+    lbLoupeImg.crossOrigin=img.crossOrigin;
+    if (lbLoupeImg.src!==(img.currentSrc||img.src)) lbLoupeImg.src=img.currentSrc||img.src;
     lbLoupeImg.style.width=r.width*LOUPE_ZOOM+'px';
     lbLoupeImg.style.height=r.height*LOUPE_ZOOM+'px';
     lbLoupeImg.style.left=-(relX*r.width*LOUPE_ZOOM-lw/2)+'px';
@@ -939,7 +942,7 @@ function toggleLoupe(cx,cy) {
 function buildLightbox(startIdx) {
     lbIdx=startIdx; hideLoupe();
     lbTrack.innerHTML=gImgs.map((src,i)=>src
-        ?`<div class="lightbox-slide"><img src="${ebayImg(src,1600)}" alt="Product image ${i+1}" decoding="async"></div>`
+        ?`<div class="lightbox-slide"><img ${photoAttrs(src)} src="${ebayImg(src,1600)}" alt="Product image ${i+1}" ${i===startIdx?'fetchpriority="high"':'loading="lazy"'} decoding="async"></div>`
         :`<div class="lightbox-slide"><div class="gallery-ph">${watchSVG(90)}</div></div>`
     ).join('');
     lbGoTo(lbIdx,false);

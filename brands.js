@@ -1,5 +1,5 @@
 'use strict';
-// Brand detection, shared by index.html and collections.html.
+// Brand detection and photo loading, shared by index.html and collections.html.
 // A title is matched on whole words, and the brand named first in it wins.
 const BRANDS = [
     ['Rolex'], ['Patek Philippe', 'patek'], ['Audemars Piguet', 'audemars', 'ap royal oak'],
@@ -75,4 +75,11 @@ function stripBrandFromTitle(title, brandLabel) {
 // Listing text is put into the page's HTML, so quotes and brackets must be escaped.
 function esc(s) {
     return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+}
+// Loads eBay's photos without the visitor's eBay cookies. In a browser signed in to
+// eBay, photo requests with cookies were left hanging while these took under a second.
+// If a photo is refused this way, it is asked for once more the normal way.
+function photoAttrs(url) {
+    return /^https:\/\/i\.ebayimg\.com\//.test(url || '')
+        ? `crossorigin="anonymous" onerror="this.onerror=null;this.removeAttribute('crossorigin')"` : '';
 }
