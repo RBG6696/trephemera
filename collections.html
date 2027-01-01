@@ -8,7 +8,6 @@
     <link rel="canonical" href="https://trephemera.com/collections.html">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link rel="preconnect" href="https://i.ebayimg.com" crossorigin>
     <link rel="preload" href="/api/ebay-listings" as="fetch" crossorigin="anonymous">
     <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,500;0,600;1,300;1,400;1,500&display=swap" rel="stylesheet">
     <style>
@@ -542,10 +541,6 @@
 const CFG = { seller: 'evintagewatches4u' };
 const EBAY_URL = `https://www.ebay.com/usr/${CFG.seller}`;
 
-function ebayImg(url, size) {
-    if (!url) return url;
-    return url.replace('/thumbs/images/', '/images/').replace(/s-l\d+(?=\.(jpg|jpeg|png|webp|avif)(\?|$))/i, 's-l' + size);
-}
 
 /* ── Fallback data ──────────────────────────────────────────── */
 const DATA = [
@@ -923,7 +918,6 @@ function updateLoupe(cx,cy) {
     left=Math.max(8,Math.min(left,window.innerWidth-lw-8));
     top=Math.max(8,Math.min(top,window.innerHeight-lh-8));
     lbLoupe.style.left=left+'px'; lbLoupe.style.top=top+'px';
-    lbLoupeImg.crossOrigin=img.crossOrigin;
     if (lbLoupeImg.src!==(img.currentSrc||img.src)) lbLoupeImg.src=img.currentSrc||img.src;
     lbLoupeImg.style.width=r.width*LOUPE_ZOOM+'px';
     lbLoupeImg.style.height=r.height*LOUPE_ZOOM+'px';

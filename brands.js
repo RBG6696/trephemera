@@ -76,10 +76,14 @@ function stripBrandFromTitle(title, brandLabel) {
 function esc(s) {
     return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
 }
-// Loads eBay's photos without the visitor's eBay cookies. In a browser signed in to
-// eBay, photo requests with cookies were left hanging while these took under a second.
-// If a photo is refused this way, it is asked for once more the normal way.
+// eBay photos are shown through this site (api/photo.js), because eBay's own server
+// is very slow in some browsers. Other addresses are left as they are.
+function ebayImg(url, size) {
+    const m = /^https:\/\/i\.ebayimg\.com\/(?:thumbs\/)?images\/g\/([\w~-]+)\/s-l\d+\./.exec(url || '');
+    return m ? `/photo/${m[1]}/${size}.webp` : url;
+}
+// If that ever fails, the photo is loaded from eBay directly.
 function photoAttrs(url) {
-    return /^https:\/\/i\.ebayimg\.com\//.test(url || '')
-        ? `crossorigin="anonymous" onerror="this.onerror=null;this.removeAttribute('crossorigin')"` : '';
+    return ebayImg(url, 500) === url ? ''
+        : `onerror="this.onerror=null;this.removeAttribute('srcset');this.src='${esc(url).replace(/s-l\d+(?=\.)/, 's-l960')}'"`;
 }

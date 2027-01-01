@@ -3,6 +3,7 @@
   "builds": [
     { "src": "api/ebay-listings.js", "use": "@vercel/node" },
     { "src": "api/ebay-auth.js", "use": "@vercel/node" },
+    { "src": "api/photo.js", "use": "@vercel/node" },
     { "src": "*.html", "use": "@vercel/static" },
     { "src": "brands.js", "use": "@vercel/static" },
     { "src": "sitemap.xml", "use": "@vercel/static" },
@@ -12,6 +13,7 @@
   "routes": [
     { "src": "/api/ebay-listings", "dest": "/api/ebay-listings.js" },
     { "src": "/api/ebay-auth", "dest": "/api/ebay-auth.js" },
+    { "src": "/photo/([^/]+)/(\\d+)\\.webp", "dest": "/api/photo.js?id=$1&size=$2" },
     { "handle": "filesystem" },
     { "src": "/", "dest": "/index.html" }
   ]
