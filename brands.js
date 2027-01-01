@@ -82,8 +82,17 @@ function ebayImg(url, size) {
     const m = /^https:\/\/i\.ebayimg\.com\/(?:thumbs\/)?images\/g\/([\w~-]+)\/s-l\d+\./.exec(url || '');
     return m ? `/photo/${m[1]}/${size}.webp` : url;
 }
-// If that ever fails, the photo is loaded from eBay directly.
+// Sold items show our own copy of a photo. This keeps eBay's address of each copy.
+const ebayCopies = new Map();
+function rememberEbayCopies(item) {
+    for (const i of [item.image, ...(item.additionalImages || [])]) {
+        if (i?.ebayUrl) ebayCopies.set(i.imageUrl, i.ebayUrl);
+    }
+}
+// If a photo fails to load, it is loaded from eBay directly.
 function photoAttrs(url) {
-    return ebayImg(url, 500) === url ? ''
-        : `onerror="this.onerror=null;this.removeAttribute('srcset');this.src='${esc(url).replace(/s-l\d+(?=\.)/, 's-l960')}'"`;
+    const original = ebayCopies.get(url) || (ebayImg(url, 500) === url ? '' : url);
+    return original
+        ? `onerror="this.onerror=null;this.removeAttribute('srcset');this.src='${esc(original).replace(/s-l\d+(?=\.)/, 's-l960')}'"`
+        : '';
 }

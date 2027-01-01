@@ -34,8 +34,7 @@ const ACCOUNTS = [
         tokenEnv: 'EBAY_NEW_USER_REFRESH_TOKEN',
         categories: ['281', '1', '371', '267', '11450', '20081'],
         // Own index: nothing that reads the original one shows these sold items.
-        soldIndexKey: 'sold:index:new',
-        maxSoldImages: 4
+        soldIndexKey: 'sold:index:new'
     },
     {
         seller: process.env.EBAY_SELLER || 'trephemera',
@@ -43,8 +42,7 @@ const ACCOUNTS = [
         siteId: '23',
         tokenEnv: 'EBAY_USER_REFRESH_TOKEN',
         categories: ['281', '1', '371'],
-        soldIndexKey: 'sold:index',
-        maxSoldImages: 24
+        soldIndexKey: 'sold:index'
     }
 ];
 const [NEW_ACCOUNT, OLD_ACCOUNT] = ACCOUNTS;
@@ -53,6 +51,13 @@ const [NEW_ACCOUNT, OLD_ACCOUNT] = ACCOUNTS;
 // limit or the function's time. What is left over is done on the next refreshes.
 const MAX_ITEM_LOOKUPS = 20;
 const MAX_IMAGE_COPIES = 15;
+// Vercel's free plan allows 2,000 photo uploads a month. Going over it blocks every
+// stored photo for 30 days, so uploads stop long before that. Sold items whose
+// photos are not copied keep showing eBay's.
+const MAX_UPLOADS_PER_MONTH = 200;
+const MAX_SOLD_IMAGES = 4;
+const MAX_COPY_TRIES = 2;
+process.env.VERCEL_BLOB_RETRIES ||= '1';
 // Reading everything from eBay takes many seconds, so visitors get the last finished
 // list from Redis and it is rebuilt behind the scenes once it is this old.
 const SNAPSHOT_FRESH_MS = 15 * 60 * 1000;
@@ -107,7 +112,7 @@ async function loadCachedSoldItems(account) {
 
 async function persistSoldItems(account, items) {
     const client = getRedis();
-    if (!client || !items.length) return;
+    if (!client || !items.length) return false;
     try {
         const pipeline = client.pipeline();
         for (const item of items) {
@@ -115,8 +120,10 @@ async function persistSoldItems(account, items) {
             pipeline.sadd(account.soldIndexKey, item.itemId);
         }
         await pipeline.exec();
+        return true;
     } catch (err) {
         console.error('Redis write failed:', err.message);
+        return false;
     }
 }
 
@@ -163,17 +170,38 @@ function blobConfigured() {
     return Boolean(process.env.BLOB_READ_WRITE_TOKEN || process.env.BLOB_STORE_ID);
 }
 
-async function copyImagesToBlob(item, maxImages) {
-    let image = item.image;
-    if (image?.imageUrl) {
-        const uploaded = await uploadImageToBlob(image.imageUrl, item.itemId, 0);
-        if (uploaded) image = { ...image, imageUrl: uploaded };
+const soldPhotos = (item) => [item.image, ...(item.additionalImages || [])].filter(i => i?.imageUrl);
+const photosToCopy = (item) => soldPhotos(item).slice(0, MAX_SOLD_IMAGES).filter(i => !isBlobUrl(i.imageUrl));
+
+// Counts the uploads before they are made. False once the month's share is used up,
+// or if they can't be counted.
+async function reserveUploads(count) {
+    const client = getRedis();
+    if (!client) return false;
+    const key = `blob:uploads:${new Date().toISOString().slice(0, 7)}`;
+    try {
+        if (await client.incrby(key, count) <= MAX_UPLOADS_PER_MONTH) return true;
+        await client.decrby(key, count);
+    } catch (err) {
+        console.error('Upload count failed:', err.message);
     }
-    const additionalImages = await Promise.all((item.additionalImages || []).slice(0, maxImages - 1).map(async (img, i) => {
-        const uploaded = await uploadImageToBlob(img.imageUrl, item.itemId, i + 1);
-        return uploaded ? { ...img, imageUrl: uploaded } : img;
+    return false;
+}
+
+// Uploads only what is missing. Each try is recorded before it starts, so that a
+// photo that keeps failing can't be uploaded again on every refresh.
+async function copyImagesToBlob(account, item) {
+    if (!await reserveUploads(photosToCopy(item).length)) return;
+    const tried = { ...item, photoTries: (item.photoTries || 0) + 1 };
+    if (!await persistSoldItems(account, [tried])) return;
+    const [image, ...additionalImages] = await Promise.all(soldPhotos(item).slice(0, MAX_SOLD_IMAGES).map(async (img, i) => {
+        if (isBlobUrl(img.imageUrl)) return img;
+        const uploaded = await uploadImageToBlob(img.imageUrl, item.itemId, i);
+        return uploaded ? { ...img, imageUrl: uploaded, ebayUrl: img.imageUrl } : img;
     }));
-    return { ...item, image, additionalImages };
+    // Older records can hold more than four copies; those stay.
+    additionalImages.push(...soldPhotos(item).slice(MAX_SOLD_IMAGES).filter(i => isBlobUrl(i.imageUrl)));
+    await persistSoldItems(account, [{ ...tried, image, additionalImages }]);
 }
 
 // One record per listing. eBay's two APIs write the same item number differently
@@ -506,19 +534,26 @@ async function loadSoldItems(account, ebayHeaders, userToken, creds) {
     ]);
     const known = new Set(cached.map(i => legacyIdFromBrowseId(String(i.itemId))));
     const fresh = dedupeSoldById(live).filter(i => !known.has(String(i.itemId)));
-    const records = dedupeSoldById(cached);
+    // eBay's own address of the main photo, in case the stored copy can't be shown.
+    const ebayPhoto = new Map(live.map(i => [String(i.itemId), i.image?.imageUrl]));
+    const records = dedupeSoldById(cached).map(i => {
+        const ebayUrl = i.image?.ebayUrl || ebayPhoto.get(legacyIdFromBrowseId(String(i.itemId)));
+        return ebayUrl && isBlobUrl(i.image?.imageUrl) ? { ...i, image: { ...i.image, ebayUrl } } : i;
+    });
 
-    const save = async () => {
+    // `shown` holds the item numbers on the site: other records need no photos.
+    const save = async (shown) => {
         const detailed = await mapLimit(fresh.slice(0, MAX_ITEM_LOOKUPS), 8,
             item => enrichSoldItem(account, item, ebayHeaders, userToken, creds));
         // Details are saved before the photos, in case the function is stopped.
         await persistSoldItems(account, detailed);
-        if (!blobConfigured()) return;
+        // Previews share the live site's photo store and its limit.
+        if (!blobConfigured() || process.env.VERCEL_ENV !== 'production') return;
         const waiting = [...records, ...detailed]
-            .filter(i => i.image?.imageUrl && !isBlobUrl(i.image.imageUrl))
+            .filter(i => shown.has(legacyIdFromBrowseId(String(i.itemId))))
+            .filter(i => photosToCopy(i).length && (i.photoTries || 0) < MAX_COPY_TRIES)
             .slice(0, MAX_IMAGE_COPIES);
-        const copied = await mapLimit(waiting, 4, item => copyImagesToBlob(item, account.maxSoldImages));
-        await persistSoldItems(account, copied);
+        await mapLimit(waiting, 4, item => copyImagesToBlob(account, item));
     };
     return { items: [...records, ...fresh], save };
 }
@@ -622,13 +657,14 @@ function mergeAccounts(current, old) {
 
 // Only what the pages use. Full descriptions and photos are loaded per item.
 function toListJson(items) {
+    const photo = (i) => ({ imageUrl: i.imageUrl, ebayUrl: i.ebayUrl });
     const slim = (item, maxImages) => ({
         itemId: item.itemId,
         title: item.title,
         price: item.price && { value: item.price.value, currency: item.price.currency },
         condition: item.condition,
-        image: item.image?.imageUrl ? { imageUrl: item.image.imageUrl } : undefined,
-        additionalImages: (item.additionalImages || []).slice(0, maxImages).map(i => ({ imageUrl: i.imageUrl })),
+        image: item.image?.imageUrl ? photo(item.image) : undefined,
+        additionalImages: (item.additionalImages || []).slice(0, maxImages).map(photo),
         itemWebUrl: item.itemWebUrl,
         shortDescription: (item.shortDescription || '').slice(0, 300),
         brand: item.brand || '',
@@ -677,8 +713,9 @@ async function buildList(creds, snapshot) {
             await client.set(SNAPSHOT_KEY, { at: Date.now() - (ok ? 0 : SNAPSHOT_FRESH_MS), data })
                 .catch(err => console.error('Snapshot write failed:', err.message));
         }
-        await current.saveSold();
-        await old.saveSold();
+        const shown = new Set(items.filter(i => i.sold).map(i => legacyIdFromBrowseId(String(i.itemId))));
+        await current.saveSold(shown);
+        await old.saveSold(shown);
     };
     return { list, ok, after };
 }

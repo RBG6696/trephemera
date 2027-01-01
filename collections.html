@@ -590,6 +590,7 @@ function countryName(code) {
     try { return COUNTRY_NAMES.of(code); } catch(_) { return code; }
 }
 function mapItem(item) {
+    rememberEbayCopies(item);
     const apiBrand = (item.brand || '').trim();
     const brand = apiBrand ? matchKnownBrand(apiBrand) : detectBrand(item.title);
     return {

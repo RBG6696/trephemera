@@ -10,6 +10,8 @@ class Redis {
     async mget(...k) { return k.map(x => store.get(x) ?? null); }
     async get(k) { return store.get(k) ?? null; }
     async set(k, v, o) { if (o?.nx && store.has(k)) return null; store.set(k, v); return 'OK'; }
+    async incrby(k, n) { store.set(k, (store.get(k) || 0) + n); return store.get(k); }
+    async decrby(k, n) { return this.incrby(k, -n); }
     pipeline() {
         return {
             set: (k, v) => store.set(k, v),
@@ -21,13 +23,13 @@ class Redis {
 const load = Module._load;
 Module._load = function (name, ...rest) {
     if (name === '@upstash/redis') return { Redis };
-    if (name === '@vercel/blob') return { put: async (p) => { copies++; return { url: `https://x.public.blob.vercel-storage.com/${p}` }; } };
+    if (name === '@vercel/blob') return { put: async (p) => { copies++; if (world.blobFails?.test(p)) throw new Error('no'); return { url: `https://x.public.blob.vercel-storage.com/${p}` }; } };
     if (name === '@vercel/functions') return { waitUntil: (p) => background.push(p) };
     return load.call(this, name, ...rest);
 };
 Object.assign(process.env, {
     EBAY_APP_ID: 'a', EBAY_CERT_ID: 'c', KV_REST_API_URL: 'u', KV_REST_API_TOKEN: 't', BLOB_STORE_ID: 'b',
-    EBAY_USER_REFRESH_TOKEN: 'old', EBAY_NEW_USER_REFRESH_TOKEN: 'new'
+    VERCEL_ENV: 'production', EBAY_USER_REFRESH_TOKEN: 'old', EBAY_NEW_USER_REFRESH_TOKEN: 'new'
 });
 
 let world;
@@ -81,8 +83,8 @@ global.fetch = async (url, opts = {}) => {
 const handler = require('../api/ebay-listings.js');
 // Makes the stored list old enough to be rebuilt by the next visit.
 function age(ms = 16 * 60000) {
-    store.get('list:v1:development').at -= ms;
-    store.delete('list:v1:development:lock');
+    store.get('list:v1:production').at -= ms;
+    store.delete('list:v1:production:lock');
 }
 async function get(query = '') {
     const headers = {};
@@ -184,7 +186,7 @@ test('every visit after the first is answered from the stored list', async () =>
     age();
     assert.equal((await get()).json.length, 1115);
     assert.equal((await get()).json.length, 1114);
-    assert.ok(Buffer.byteLength(JSON.stringify(store.get('list:v1:development'))) < 1000000);
+    assert.ok(Buffer.byteLength(JSON.stringify(store.get('list:v1:production'))) < 1000000);
 });
 test('a failed refresh keeps the last complete list', async () => {
     reset();
@@ -212,4 +214,38 @@ test('old false "sold" records stay hidden once their originals have moved', asy
     record('1951', 'Really sold');
     sets.set('sold:index', new Set(['1950', '398196646215', '1951']));
     assert.deepEqual((await get()).json.filter(i => i.sold).map(i => i.title), ['Really sold']);
+});
+const sales = (n) => {
+    const sold = many(n, 7000, { cur: 'USD', country: 'LB' });
+    reset({ sold: { evintagewatches4u: sold, trephemera: [] } });
+    world.details = Object.fromEntries([options, ...sold].map(i => [i.id, i]));
+};
+const visits = async (n) => { for (let i = 0; i < n; i++) { await get(); age(); } };
+test('a photo that keeps failing is tried twice, and the others only once', async () => {
+    sales(1);
+    world.blobFails = /\/0\.jpeg$/;
+    await visits(6);
+    assert.equal(copies, 4 + 1);
+    const item = (await get()).json.find(i => i.sold);
+    assert.match(item.image.imageUrl, /ebayimg/);
+    assert.match(item.additionalImages[0].imageUrl, /blob/);
+    assert.match(item.additionalImages[0].ebayUrl, /ebayimg/);
+});
+test('uploads stop at the monthly share, and the items still show', async () => {
+    sales(70);
+    await visits(12);
+    assert.equal(copies, 200);
+    assert.equal((await get()).json.filter(i => i.sold && i.image.imageUrl).length, 70);
+});
+test('previews and hidden records upload nothing', async () => {
+    sales(3);
+    process.env.VERCEL_ENV = 'preview';
+    await visits(2);
+    process.env.VERCEL_ENV = 'production';
+    assert.equal(copies, 0);
+    reset();
+    store.set('sold:item:1900', { ...summary(movedOld), itemId: '1900', sold: true });
+    sets.set('sold:index', new Set(['1900']));
+    await visits(2);
+    assert.equal(copies, 0);
 });

@@ -462,6 +462,7 @@ function loadFeatured() {
             const sold = items.filter(i => i.sold || i.sellingState === 'ENDED');
             const combined = [...available, ...sold].slice(0, 6);
             renderFeatured(combined.map(item => {
+                rememberEbayCopies(item);
                 const apiBrand = (item.brand || '').trim();
                 const brand = apiBrand ? matchKnownBrand(apiBrand) : detectBrand(item.title);
                 return {
