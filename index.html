@@ -224,7 +224,7 @@
         "addressCountry": "BE"
       },
       "sameAs": [
-        "https://www.ebay.com/usr/trephemera"
+        "https://www.ebay.com/usr/evintagewatches4u"
       ]
     }
     </script>
@@ -331,7 +331,7 @@
                     WhatsApp: +32 490 11 32 08
                 </a>
             </div>
-            <a href="https://www.ebay.com/usr/trephemera" target="_blank" rel="noopener noreferrer" class="contact-ebay">Visit Our eBay Store</a>
+            <a href="https://www.ebay.com/usr/evintagewatches4u" target="_blank" rel="noopener noreferrer" class="contact-ebay">Visit Our eBay Store</a>
         </div>
     </section>
 </main>
@@ -347,6 +347,7 @@
     </div>
 </footer>
 
+<script src="/brands.js"></script>
 <script>
 'use strict';
 
@@ -384,67 +385,6 @@ function watchSVG() {
     return `<svg class="watch-icon" viewBox="0 0 80 80" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><circle cx="40" cy="40" r="24" stroke="#c49a6c" stroke-width="1"/><circle cx="40" cy="40" r="20" stroke="#c49a6c" stroke-width=".5"/><line x1="40" y1="20" x2="40" y2="25" stroke="#c49a6c" stroke-width="1.5"/><line x1="40" y1="55" x2="40" y2="60" stroke="#c49a6c" stroke-width="1.5"/><line x1="20" y1="40" x2="25" y2="40" stroke="#c49a6c" stroke-width="1.5"/><line x1="55" y1="40" x2="60" y2="40" stroke="#c49a6c" stroke-width="1.5"/><line x1="40" y1="40" x2="40" y2="27" stroke="#c49a6c" stroke-width="1.5" stroke-linecap="round"/><line x1="40" y1="40" x2="49" y2="45" stroke="#c49a6c" stroke-width="1" stroke-linecap="round"/><circle cx="40" cy="40" r="2" fill="#c49a6c"/><rect x="28" y="13" width="24" height="6" rx="1" stroke="#c49a6c" stroke-width=".5"/><rect x="28" y="61" width="24" height="6" rx="1" stroke="#c49a6c" stroke-width=".5"/></svg>`;
 }
 
-/* ── Brand detection — kept in sync with collections.html ───── */
-const BRANDS = [
-    { key:'rolex', label:'Rolex', terms:['rolex'] },
-    { key:'patek-philippe', label:'Patek Philippe', terms:['patek philippe','patek'] },
-    { key:'audemars-piguet', label:'Audemars Piguet', terms:['audemars piguet','audemars',' ap '] },
-    { key:'vacheron-constantin', label:'Vacheron Constantin', terms:['vacheron constantin','vacheron'] },
-    { key:'richard-mille', label:'Richard Mille', terms:['richard mille'] },
-    { key:'a-lange', label:'A. Lange & Söhne', terms:['lange & söhne','lange & sohne','a. lange','a lange'] },
-    { key:'iwc', label:'IWC Schaffhausen', terms:['iwc schaffhausen','iwc'] },
-    { key:'jaeger-lecoultre', label:'Jaeger-LeCoultre', terms:['jaeger-lecoultre','jaeger lecoultre','jaeger'] },
-    { key:'breguet', label:'Breguet', terms:['breguet'] },
-    { key:'omega', label:'Omega', terms:['omega'] },
-    { key:'cartier', label:'Cartier', terms:['cartier'] },
-    { key:'christophe-claret', label:'Christophe Claret', terms:['christophe claret','christophe'] },
-    { key:'de-bethune', label:'De Bethune', terms:['de bethune'] },
-    { key:'greubel-forsey', label:'Greubel Forsey', terms:['greubel forsey','greubel'] },
-    { key:'tag-heuer', label:'Tag Heuer', terms:['tag heuer','tag-heuer'] },
-    { key:'universal-geneve', label:'Universal Genève', terms:['universal genève','universal geneve'] },
-    { key:'van-cleef-arpels', label:'Van Cleef & Arpels', terms:['van cleef & arpels','van cleef and arpels','van cleef'] },
-    { key:'girard-perregaux', label:'Girard-Perregaux', terms:['girard-perregaux','girard perregaux'] },
-    { key:'ulysse-nardin', label:'Ulysse Nardin', terms:['ulysse nardin'] }
-];
-const BRAND_ALIASES = {
-    'christophe': { key:'christophe-claret', label:'Christophe Claret' },
-    'de':         { key:'de-bethune',        label:'De Bethune' },
-    'greubel':    { key:'greubel-forsey',    label:'Greubel Forsey' },
-    'tag':        { key:'tag-heuer',         label:'Tag Heuer' },
-    'universal':  { key:'universal-geneve',  label:'Universal Genève' },
-    'van':        { key:'van-cleef-arpels',  label:'Van Cleef & Arpels' },
-    'girard':     { key:'girard-perregaux',  label:'Girard-Perregaux' },
-    'ulysse':     { key:'ulysse-nardin',     label:'Ulysse Nardin' }
-};
-const STOPWORDS = new Set(['the','a','an','rare','vintage','original','genuine','authentic','official','new','old','antique','set','lot','watch','watches']);
-function slugify(s) { return s.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'') || 'other'; }
-function toTitleCase(s) {
-    return (s || '').toLowerCase().replace(/\b([a-zà-ÿ])/gi, c => c.toUpperCase());
-}
-function detectBrand(title) {
-    const t = (title || '').toLowerCase();
-    for (const b of BRANDS) if (b.terms.some(s => t.includes(s))) return { key:b.key, label:b.label };
-    const words = (title || '').replace(/[^A-Za-z0-9&.\- ]/g,' ').split(/\s+/).filter(Boolean);
-    for (let i = 0; i < words.length - 1; i++) {
-        const pair = (words[i] + ' ' + words[i + 1]).toLowerCase();
-        for (const b of BRANDS) if (b.terms.some(s => pair.includes(s) || s.includes(pair))) return { key:b.key, label:b.label };
-    }
-    const first = words.find(w => !STOPWORDS.has(w.toLowerCase())) || words[0] || 'Other';
-    const alias = BRAND_ALIASES[first.toLowerCase()];
-    if (alias) return alias;
-    const label = toTitleCase(first);
-    return { key: slugify(label), label };
-}
-// Brand came straight from eBay (item specific / aspect) — trust it over the title.
-function matchKnownBrand(apiBrand) {
-    const t = apiBrand.toLowerCase().trim();
-    for (const b of BRANDS) {
-        if (t === b.label.toLowerCase() || b.terms.some(s => t.includes(s))) return { key:b.key, label:b.label };
-    }
-    const label = toTitleCase(apiBrand.trim());
-    return { key: slugify(label), label };
-}
-
 const CONDITION_EN = {
     'neuf':'New','neuf avec étiquettes':'New with tags','neuf sans étiquette':'New without tags',
     'neuf sans étiquettes':'New without tags','neuf sans emballage':'New without box','comme neuf':'Like New',
@@ -471,17 +411,6 @@ function translateCondition(c) {
     return CONDITION_EN[c.trim().toLowerCase()] || c;
 }
 
-function stripBrandFromTitle(title, brandLabel) {
-    if (!title || !brandLabel) return title;
-    const pattern = brandLabel
-        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-        .replace(/[éè]/gi, '[eéè]')
-        .replace(/-/g, '[ -]?')
-        .replace(/&/g, '(?:&|and)');
-    const regex = new RegExp('^' + pattern + '\\s*', 'i');
-    return title.replace(regex, '');
-}
-
 /* ── Skeleton loading state ───────────────────────────────────── */
 function renderSkeleton(count = 6) {
     document.getElementById('listings-container').innerHTML = Array.from({ length: count }).map(() => `
@@ -498,7 +427,8 @@ function renderSkeleton(count = 6) {
 }
 
 function renderFeatured(items) {
-    document.getElementById('listings-container').innerHTML = items.map((p, i) => {
+    document.getElementById('listings-container').innerHTML = items.map((raw, i) => {
+        const p = { ...raw, brand: esc(raw.brand), title: esc(raw.title), meta: esc(raw.meta) };
         const soldBanner   = p.sold ? `<div class="listing-sold-banner" aria-hidden="true">Sold</div>` : '';
         const imgFilter    = p.sold ? 'filter:grayscale(100%);' : '';
         const priceDisplay = p.sold ? '' : `<div class="listing-price">${p.price}</div>`;

@@ -1,5 +1,9 @@
 // Trephemera — eBay API Proxy
-// Env: EBAY_APP_ID, EBAY_CERT_ID, EBAY_SELLER, EBAY_DEV_ID (optional), EBAY_USER_REFRESH_TOKEN
+// Shows two eBay accounts as one collection: evintagewatches4u (ebay.com, USD) and
+// trephemera (ebay.be, EUR), whose listings are being moved to the first one.
+// Env: EBAY_APP_ID, EBAY_CERT_ID, EBAY_DEV_ID (optional)
+// Env (new account): EBAY_NEW_USER_REFRESH_TOKEN, EBAY_NEW_SELLER (optional)
+// Env (old account): EBAY_USER_REFRESH_TOKEN, EBAY_SELLER (optional)
 // Env (persistent sold-item store): UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN
 //   — provisioned via Vercel Dashboard → Storage → Marketplace → Upstash for Redis.
 //   Vercel KV is deprecated; Upstash is its direct successor and uses the same
@@ -14,11 +18,41 @@ const { put } = require('@vercel/blob');
 
 let cachedAppToken = null;
 let appTokenExpiry = 0;
-let cachedUserToken = null;
-let userTokenExpiry = 0;
+const userTokens = new Map(); // refresh-token env name -> { token, expiry }
 
 const TRADING_URL = 'https://api.ebay.com/ws/api.dll';
-const SITE_ID = '23'; // eBay Belgium
+
+// Categories searched per account. Anything listed elsewhere is still found through
+// the account's own active list, once its refresh token is set.
+const ACCOUNTS = [
+    {
+        seller: process.env.EBAY_NEW_SELLER || 'evintagewatches4u',
+        marketplace: 'EBAY_US',
+        siteId: '0',
+        tokenEnv: 'EBAY_NEW_USER_REFRESH_TOKEN',
+        categories: ['281', '1', '371', '267', '11450', '20081'],
+        // Own index: nothing that reads the original one shows these sold items.
+        soldIndexKey: 'sold:index:new',
+        maxSoldImages: 4
+    },
+    {
+        seller: process.env.EBAY_SELLER || 'trephemera',
+        marketplace: 'EBAY_BE',
+        siteId: '23',
+        tokenEnv: 'EBAY_USER_REFRESH_TOKEN',
+        categories: ['281', '1', '371'],
+        soldIndexKey: 'sold:index',
+        maxSoldImages: 24
+    }
+];
+const [NEW_ACCOUNT, OLD_ACCOUNT] = ACCOUNTS;
+
+// Per refresh of the list, so that a big account can't use up eBay's daily call
+// limit or the function's time. What is left over is done on the next refreshes.
+const MAX_ITEM_LOOKUPS = 20;
+const MAX_IMAGE_COPIES = 15;
+// Vercel refuses responses over 4.5 MB.
+const MAX_LIST_BYTES = 4000000;
 const OAUTH_SCOPE = process.env.EBAY_OAUTH_SCOPES || 'https://api.ebay.com/oauth/api_scope';
 
 // ── Persistent sold-item store ──────────────────────────────────────────
@@ -26,7 +60,6 @@ const OAUTH_SCOPE = process.env.EBAY_OAUTH_SCOPES || 'https://api.ebay.com/oauth
 // ("sold:index") listing every itemId we've stored so we can enumerate them.
 // This is what lets sold items keep showing on the site after eBay's
 // GetMyeBaySelling SoldList window (60 days) rolls past them.
-const SOLD_INDEX_KEY = 'sold:index';
 const soldItemKey = (id) => `sold:item:${id}`;
 
 let redis = null;
@@ -47,13 +80,15 @@ function getRedis() {
     return redis;
 }
 
-async function loadCachedSoldItems() {
+async function loadCachedSoldItems(account) {
     const client = getRedis();
     if (!client) return [];
     try {
-        const ids = await client.smembers(SOLD_INDEX_KEY);
-        if (!ids || !ids.length) return [];
-        const items = await Promise.all(ids.map((id) => client.get(soldItemKey(id))));
+        const ids = await client.smembers(account.soldIndexKey);
+        const items = [];
+        for (let i = 0; i < (ids || []).length; i += 100) {
+            items.push(...await client.mget(...ids.slice(i, i + 100).map(soldItemKey)));
+        }
         return items.filter(Boolean);
     } catch (err) {
         console.error('Redis read failed:', err.message);
@@ -61,15 +96,14 @@ async function loadCachedSoldItems() {
     }
 }
 
-async function persistSoldItems(items) {
+async function persistSoldItems(account, items) {
     const client = getRedis();
     if (!client || !items.length) return;
     try {
         const pipeline = client.pipeline();
         for (const item of items) {
-            if (!item.itemId) continue;
             pipeline.set(soldItemKey(item.itemId), item);
-            pipeline.sadd(SOLD_INDEX_KEY, item.itemId);
+            pipeline.sadd(account.soldIndexKey, item.itemId);
         }
         await pipeline.exec();
     } catch (err) {
@@ -120,71 +154,61 @@ function blobConfigured() {
     return Boolean(process.env.BLOB_READ_WRITE_TOKEN || process.env.BLOB_STORE_ID);
 }
 
-// If this item's images were already migrated to Blob on a previous request,
-// reuse those URLs (no re-download). Otherwise, migrate them now — this only
-// costs bandwidth/storage once per item, ever, not on every visit.
-async function ensureImagesInBlob(item, existingCached) {
-    if (!blobConfigured()) return item; // Blob not configured yet — leave eBay URLs as-is
-
-    if (existingCached && isBlobUrl(existingCached.image?.imageUrl)) {
-        return { ...item, image: existingCached.image, additionalImages: existingCached.additionalImages };
+async function copyImagesToBlob(item, maxImages) {
+    let image = item.image;
+    if (image?.imageUrl) {
+        const uploaded = await uploadImageToBlob(image.imageUrl, item.itemId, 0);
+        if (uploaded) image = { ...image, imageUrl: uploaded };
     }
-
-    let newImage = item.image;
-    if (item.image?.imageUrl) {
-        const uploaded = await uploadImageToBlob(item.image.imageUrl, item.itemId, 0);
-        if (uploaded) newImage = { ...item.image, imageUrl: uploaded };
-    }
-
-    const sourceAdditional = item.additionalImages || [];
-    const newAdditional = await Promise.all(sourceAdditional.map(async (img, i) => {
+    const additionalImages = await Promise.all((item.additionalImages || []).slice(0, maxImages - 1).map(async (img, i) => {
         const uploaded = await uploadImageToBlob(img.imageUrl, item.itemId, i + 1);
         return uploaded ? { ...img, imageUrl: uploaded } : img;
     }));
-
-    return { ...item, image: newImage, additionalImages: newAdditional };
+    return { ...item, image, additionalImages };
 }
 
-// Runs across every sold item we're about to send back — whether it came from
-// the live eBay call or purely from our own cache — and migrates any that
-// aren't on Blob yet. Already-migrated items are skipped immediately (cheap
-// check), so this stays fast after the first pass, but nothing is permanently
-// missed just because eBay stopped returning it as "sold" before it got migrated.
-async function backfillImageMigration(items) {
-    if (!blobConfigured() || !items.length) return items;
-    const client = getRedis();
-
-    return Promise.all(items.map(async (item) => {
-        if (isBlobUrl(item.image?.imageUrl)) return item; // already migrated, nothing to do
-
-        const migrated = await ensureImagesInBlob(item, null);
-
-        if (client && item.itemId) {
-            try {
-                await client.set(soldItemKey(item.itemId), migrated);
-                await client.sadd(SOLD_INDEX_KEY, item.itemId);
-            } catch (err) {
-                console.error('Redis write (image backfill) failed:', err.message);
-            }
-        }
-
-        return migrated;
-    }));
-}
-
-// Live sold items win over cached copies of the same item (fresher price/desc/etc.);
-// anything only present in the cache (because eBay stopped returning it) is kept as-is.
-function dedupeSoldById(cached, live) {
+// One record per listing. eBay's two APIs write the same item number differently
+// ("v1|123|0" and "123"), so the plain number is what counts. A record whose
+// photos are already copied wins, so nothing is copied twice.
+function dedupeSoldById(items) {
     const map = new Map();
-    for (const it of cached) if (it.itemId) map.set(String(it.itemId), it);
-    for (const it of live) if (it.itemId) map.set(String(it.itemId), it);
+    for (const it of items) {
+        if (!it.itemId) continue;
+        const id = legacyIdFromBrowseId(String(it.itemId));
+        const seen = map.get(id);
+        if (!seen || (!isBlobUrl(seen.image?.imageUrl) && isBlobUrl(it.image?.imageUrl))) map.set(id, it);
+    }
     return [...map.values()];
 }
 
+// Like Promise.all(items.map(fn)), with at most `size` running at a time.
+async function mapLimit(items, size, fn) {
+    const out = new Array(items.length);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(size, items.length) }, async () => {
+        while (next < items.length) {
+            const i = next++;
+            out[i] = await fn(items[i], i);
+        }
+    }));
+    return out;
+}
+
+function decodeEntities(s) {
+    const named = { lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', amp: '&' };
+    return (s || '').replace(/&(?:#(\d+)|#x([0-9a-f]+)|(lt|gt|quot|apos|nbsp|amp));/gi, (m, dec, hex, name) => {
+        if (name) return named[name.toLowerCase()];
+        const code = dec ? parseInt(dec, 10) : parseInt(hex, 16);
+        return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : m;
+    });
+}
+
 function stripHtml(html) {
-    return (html || '')
+    // The Trading API escapes the whole description once more ("&lt;p&gt;").
+    const source = /<\w/.test(html || '') ? html : decodeEntities(html);
+    return decodeEntities((source || '')
         .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
-        .replace(/<[^>]+>/g, ' ')
+        .replace(/<[^>]+>/g, ' '))
         .replace(/\s+/g, ' ')
         .trim();
 }
@@ -266,6 +290,8 @@ function normalizeBrowseItem(item, sold = false) {
         itemWebUrl: item.itemWebUrl,
         shortDescription: desc,
         brand: extractBrowseBrand(item),
+        country: item.itemLocation?.country,
+        listedAt: item.itemOriginDate || item.itemCreationDate,
         sold
     };
 }
@@ -281,14 +307,15 @@ function normalizeTradingSoldItem(block) {
 
     return {
         itemId,
-        title: extractTag(block, 'Title'),
+        title: decodeEntities(extractTag(block, 'Title')),
         price: priceVal ? { value: priceVal, currency } : null,
         condition: extractTag(block, 'ConditionDisplayName'),
         image: mainImage ? { imageUrl: mainImage } : undefined,
         additionalImages: pictureUrls.filter(u => u !== mainImage).map(url => ({ imageUrl: url })),
-        itemWebUrl: extractTag(block, 'ViewItemURL'),
+        itemWebUrl: decodeEntities(extractTag(block, 'ViewItemURL')),
         shortDescription: stripHtml(extractTag(block, 'Description')) || '',
-        brand: extractItemSpecific(block, BRAND_ASPECT_NAMES),
+        brand: decodeEntities(extractItemSpecific(block, BRAND_ASPECT_NAMES)),
+        listedAt: extractTag(block, 'StartTime') || undefined,
         sold: true
     };
 }
@@ -308,11 +335,12 @@ async function getAppToken(appId, certId) {
     return cachedAppToken;
 }
 
-async function getUserToken(appId, certId) {
-    const refresh = process.env.EBAY_USER_REFRESH_TOKEN;
+async function getUserToken(account, appId, certId) {
+    const refresh = process.env[account.tokenEnv];
     if (!refresh) return null;
 
-    if (cachedUserToken && Date.now() < userTokenExpiry) return cachedUserToken;
+    const cached = userTokens.get(account.tokenEnv);
+    if (cached && Date.now() < cached.expiry) return cached.token;
 
     const creds = Buffer.from(`${appId}:${certId}`).toString('base64');
     const r = await fetch('https://api.ebay.com/identity/v1/oauth2/token', {
@@ -321,18 +349,23 @@ async function getUserToken(appId, certId) {
         body: `grant_type=refresh_token&refresh_token=${encodeURIComponent(refresh)}&scope=${encodeURIComponent(OAUTH_SCOPE)}`
     });
     const d = await r.json();
-    if (!d.access_token) return null;
+    if (!d.access_token) {
+        console.error(`eBay refused ${account.tokenEnv}:`, d.error_description || d.error);
+        return null;
+    }
 
-    cachedUserToken = d.access_token;
-    userTokenExpiry = Date.now() + ((d.expires_in || 7200) - 60) * 1000;
-    return cachedUserToken;
+    userTokens.set(account.tokenEnv, {
+        token: d.access_token,
+        expiry: Date.now() + ((d.expires_in || 7200) - 60) * 1000
+    });
+    return d.access_token;
 }
 
-async function tradingCall(callName, xml, userToken, appId, devId, certId) {
+async function tradingCall(account, callName, xml, userToken, { appId, devId, certId }) {
     const headers = {
         'X-EBAY-API-CALL-NAME': callName,
         'X-EBAY-API-COMPATIBILITY-LEVEL': '967',
-        'X-EBAY-API-SITEID': SITE_ID,
+        'X-EBAY-API-SITEID': account.siteId,
         'X-EBAY-API-IAF-TOKEN': userToken,
         'Content-Type': 'text/xml'
     };
@@ -344,72 +377,58 @@ async function tradingCall(callName, xml, userToken, appId, devId, certId) {
     return r.text();
 }
 
-async function fetchSoldViaTrading(userToken, appId, devId, certId) {
-    const allBlocks = [];
-    let page = 1;
-    let totalPages = 1;
-
-    while (page <= totalPages) {
+// Reads every page of one GetMyeBaySelling list. Returns null if any page fails, so
+// that half a list is never mistaken for the whole one.
+async function fetchSellingList(account, list, options, userToken, creds) {
+    const getPage = async (page) => {
         const xml = `<?xml version="1.0" encoding="utf-8"?>
 <GetMyeBaySellingRequest xmlns="urn:ebay:apis:eBLBaseComponents">
   <DetailLevel>ReturnAll</DetailLevel>
-  <SoldList>
-    <Include>true</Include>
-    <DurationInDays>60</DurationInDays>
+  <${list}>
+    <Include>true</Include>${options}
     <Pagination>
       <EntriesPerPage>200</EntriesPerPage>
       <PageNumber>${page}</PageNumber>
     </Pagination>
-  </SoldList>
+  </${list}>
 </GetMyeBaySellingRequest>`;
-
-        const response = await tradingCall('GetMyeBaySelling', xml, userToken, appId, devId, certId);
+        const response = await tradingCall(account, 'GetMyeBaySelling', xml, userToken, creds);
         const ack = extractTag(response, 'Ack');
-        if (ack !== 'Success' && ack !== 'Warning') return [];
+        if (ack !== 'Success' && ack !== 'Warning') {
+            throw new Error(extractTag(response, 'LongMessage') || 'no answer');
+        }
+        // Without this element the list is empty. The response then still holds other
+        // lists, such as unsold items, which must not be read as this one.
+        return response.match(new RegExp(`<${list}>([\\s\\S]*?)</${list}>`))?.[1] || '';
+    };
 
-        const soldList = response.match(/<SoldList>([\s\S]*?)<\/SoldList>/i)?.[1] || response;
-        allBlocks.push(...extractItemBlocks(soldList));
-
-        const pages = parseInt(extractTag(soldList, 'TotalNumberOfPages'), 10);
-        totalPages = Number.isFinite(pages) && pages > 0 ? pages : 1;
-        page++;
+    try {
+        const first = await getPage(1);
+        const pages = parseInt(extractTag(first, 'TotalNumberOfPages'), 10) || 1;
+        const rest = await mapLimit(Array.from({ length: pages - 1 }, (_, i) => i + 2), 4, getPage);
+        return [first, ...rest];
+    } catch (err) {
+        console.error(`${account.seller} ${list} failed:`, err.message);
+        return null;
     }
-
-    return allBlocks.map(normalizeTradingSoldItem).filter(i => i.itemId);
 }
 
-async function fetchActiveViaTrading(userToken, appId, devId, certId) {
-    const allBlocks = [];
-    let page = 1;
-    let totalPages = 1;
+async function fetchSoldViaTrading(account, userToken, creds) {
+    const pages = await fetchSellingList(account, 'SoldList', '\n    <DurationInDays>60</DurationInDays>', userToken, creds);
+    // Only items inside a real transaction count as sold. A listing that merely
+    // ended, like one moved to the other account, has none.
+    return (pages || [])
+        .flatMap(xml => [...xml.matchAll(/<Transaction>([\s\S]*?)<\/Transaction>/g)].map(m => m[1]))
+        .filter(t => extractTag(t, 'TransactionID'))
+        .flatMap(extractItemBlocks)
+        .map(normalizeTradingSoldItem)
+        .filter(i => i.itemId);
+}
 
-    while (page <= totalPages) {
-        const xml = `<?xml version="1.0" encoding="utf-8"?>
-<GetMyeBaySellingRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-  <DetailLevel>ReturnAll</DetailLevel>
-  <ActiveList>
-    <Include>true</Include>
-    <Pagination>
-      <EntriesPerPage>200</EntriesPerPage>
-      <PageNumber>${page}</PageNumber>
-    </Pagination>
-  </ActiveList>
-</GetMyeBaySellingRequest>`;
-
-        const response = await tradingCall('GetMyeBaySelling', xml, userToken, appId, devId, certId);
-        const ack = extractTag(response, 'Ack');
-        if (ack !== 'Success' && ack !== 'Warning') break;
-
-        const activeList = response.match(/<ActiveList>([\s\S]*?)<\/ActiveList>/i)?.[1] || '';
-        allBlocks.push(...extractItemBlocks(activeList));
-
-        const pages = parseInt(extractTag(activeList, 'TotalNumberOfPages'), 10);
-        totalPages = Number.isFinite(pages) && pages > 0 ? pages : 1;
-        page++;
-    }
-
-    return allBlocks
-        .map(b => { const i = normalizeTradingSoldItem(b); i.sold = false; return i; })
+async function fetchActiveViaTrading(account, userToken, creds) {
+    const pages = await fetchSellingList(account, 'ActiveList', '', userToken, creds);
+    return pages && pages.flatMap(extractItemBlocks)
+        .map(b => ({ ...normalizeTradingSoldItem(b), sold: false }))
         .filter(i => i.itemId);
 }
 
@@ -430,104 +449,193 @@ async function fetchBrowseItem(ebayHeaders, id) {
         );
     }
 
-    const item = await r.json();
-    if (item.errors) return null;
+    let item = await r.json();
+    if (item.errors && !trimmed.includes('|')) {
+        // A listing with options has no single item: take its first option.
+        r = await fetch(
+            `https://api.ebay.com/buy/browse/v1/item/get_items_by_item_group?item_group_id=${encodeURIComponent(trimmed)}`,
+            { headers: ebayHeaders }
+        );
+        const group = await r.json();
+        item = group.items?.[0];
+        if (item && !item.description) item.description = group.commonDescriptions?.[0]?.description;
+    }
+    if (!item || item.errors) return null;
     return item;
 }
 
-async function enrichSoldItem(tradingItem, ebayHeaders, userToken, appId, devId, certId) {
+async function enrichSoldItem(account, tradingItem, ebayHeaders, userToken, creds) {
     const browseItem = await fetchBrowseItem(ebayHeaders, tradingItem.itemId);
     if (browseItem) {
         const normalized = normalizeBrowseItem(browseItem, true);
         if (!normalized.brand) normalized.brand = tradingItem.brand || '';
         return normalized;
     }
+    return (await fetchTradingItem(account, tradingItem.itemId, userToken, creds)) || tradingItem;
+}
 
-    if (userToken && !tradingItem.shortDescription) {
-        const getItemXml = `<?xml version="1.0" encoding="utf-8"?>
+async function fetchTradingItem(account, legacyId, userToken, creds) {
+    const getItemXml = `<?xml version="1.0" encoding="utf-8"?>
 <GetItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-  <ItemID>${tradingItem.itemId}</ItemID>
+  <ItemID>${legacyId}</ItemID>
   <DetailLevel>ReturnAll</DetailLevel>
 </GetItemRequest>`;
-        const response = await tradingCall('GetItem', getItemXml, userToken, appId, devId, certId);
-        if (extractTag(response, 'Ack') === 'Success') {
-            const block = response.match(/<Item>([\s\S]*?)<\/Item>/i)?.[1];
-            if (block) return normalizeTradingSoldItem(block);
+    const response = await tradingCall(account, 'GetItem', getItemXml, userToken, creds);
+    if (extractTag(response, 'Ack') !== 'Success') return null;
+    const block = response.match(/<Item>([\s\S]*?)<\/Item>/i)?.[1];
+    return block ? normalizeTradingSoldItem(block) : null;
+}
+
+// Everything ever sold on one account: our own permanent record, plus what eBay
+// reports for the last 60 days. Details and photo copies are made once per item.
+async function loadSoldItems(account, ebayHeaders, userToken, creds) {
+    const [cached, live] = await Promise.all([
+        loadCachedSoldItems(account),
+        userToken ? fetchSoldViaTrading(account, userToken, creds) : []
+    ]);
+    const known = new Set(cached.map(i => legacyIdFromBrowseId(String(i.itemId))));
+    const fresh = dedupeSoldById(live).filter(i => !known.has(String(i.itemId)));
+
+    const detailed = await mapLimit(fresh.slice(0, MAX_ITEM_LOOKUPS), 8,
+        item => enrichSoldItem(account, item, ebayHeaders, userToken, creds));
+    const records = dedupeSoldById([...cached, ...detailed]);
+
+    const changed = new Map(detailed.map(i => [i.itemId, i]));
+    if (blobConfigured()) {
+        const waiting = records.filter(i => i.image?.imageUrl && !isBlobUrl(i.image.imageUrl)).slice(0, MAX_IMAGE_COPIES);
+        const copied = await mapLimit(waiting, 4, item => copyImagesToBlob(item, account.maxSoldImages));
+        copied.forEach(item => {
+            records[records.findIndex(r => r.itemId === item.itemId)] = item;
+            changed.set(item.itemId, item);
+        });
+    }
+    // Saved before responding, because the runtime may stop once the response is sent.
+    await persistSoldItems(account, [...changed.values()]);
+
+    return [...records, ...fresh.slice(MAX_ITEM_LOOKUPS)];
+}
+
+// Public search, all pages of every category. `ok` is false if any request failed.
+async function searchListings(account, ebayHeaders) {
+    const getPage = async (category, offset) => {
+        const url = `https://api.ebay.com/buy/browse/v1/item_summary/search?category_ids=${category}`
+            + `&filter=sellers:%7B${encodeURIComponent(account.seller)}%7D&limit=200&offset=${offset}`;
+        try {
+            const r = await fetch(url, { headers: ebayHeaders });
+            const data = await r.json();
+            if (!r.ok || data.errors) throw new Error(data.errors?.[0]?.message || `HTTP ${r.status}`);
+            return data;
+        } catch (err) {
+            console.error(`${account.seller} search in ${category} failed:`, err.message);
+            return null;
+        }
+    };
+
+    const firsts = await Promise.all(account.categories.map(c => getPage(c, 0)));
+    const more = firsts.flatMap((data, i) => {
+        const pages = Math.ceil(Math.min(data?.total || 0, 10000) / 200);
+        return Array.from({ length: Math.max(0, pages - 1) }, (_, p) => [account.categories[i], (p + 1) * 200]);
+    });
+    const rest = await mapLimit(more, 4, ([category, offset]) => getPage(category, offset));
+
+    const byId = new Map();
+    for (const data of [...firsts, ...rest]) {
+        for (const item of data?.itemSummaries || []) {
+            const id = legacyIdFromBrowseId(item.itemId);
+            if (!byId.has(id)) byId.set(id, normalizeBrowseItem(item, false));
         }
     }
-
-    return tradingItem;
+    return { byId, ok: [...firsts, ...rest].every(Boolean) };
 }
 
-async function fetchSoldItems(appId, devId, certId, ebayHeaders) {
-    const userToken = await getUserToken(appId, certId);
-    if (!userToken) return [];
+// eBay's public search runs behind: it misses new listings and keeps ended ones.
+// The account's own active list is exact, so with a token it decides what is shown.
+async function loadActiveItems(account, ebayHeaders, userToken, creds) {
+    const [search, own] = await Promise.all([
+        searchListings(account, ebayHeaders),
+        userToken ? fetchActiveViaTrading(account, userToken, creds) : null
+    ]);
+    if (!own) return { items: [...search.byId.values()], ok: search.ok && !process.env[account.tokenEnv] };
 
-    const tradingSold = await fetchSoldViaTrading(userToken, appId, devId, certId);
-    // Each sold item needs its own Browse/Trading round-trip for full details —
-    // doing these one at a time was the main reason the listing endpoint could
-    // take many seconds to respond. Fire them all at once instead.
-    return Promise.all(
-        tradingSold.map(item => enrichSoldItem(item, ebayHeaders, userToken, appId, devId, certId))
-    );
-}
-
-// Attaches the real eBay "Brand" specific to every active listing (sourced cheaply
-// from the bulk Trading API call we already make) and fills in any items missed by
-// the 3 Browse category searches. The per-item lookups for missing items run in
-// parallel rather than one at a time.
-async function enrichActiveListings(active, ebayHeaders, appId, devId, certId) {
-    const userToken = await getUserToken(appId, certId);
-    if (!userToken) return active;
-
-    const tradingActive = await fetchActiveViaTrading(userToken, appId, devId, certId);
-    const tradingByLegacy = new Map();
-    for (const t of tradingActive) if (t.itemId) tradingByLegacy.set(String(t.itemId), t);
-
-    const browseIds = new Set();
-    for (const item of active) {
-        browseIds.add(item.itemId);
-        const legacy = legacyIdFromBrowseId(item.itemId);
-        if (legacy) browseIds.add(legacy);
-        const match = tradingByLegacy.get(String(legacy)) || tradingByLegacy.get(String(item.itemId));
-        if (match && match.brand) item.brand = match.brand;
-    }
-
-    const missing = tradingActive.filter(t => {
-        const legacy = legacyIdFromBrowseId(t.itemId);
-        return !browseIds.has(t.itemId) && !browseIds.has(legacy);
+    let lookups = 0;
+    const seen = new Set();
+    const unique = own.filter(t => !seen.has(t.itemId) && seen.add(t.itemId));
+    const items = await mapLimit(unique, 8, async (t) => {
+        let item = search.byId.get(String(t.itemId));
+        if (!item && lookups < MAX_ITEM_LOOKUPS) {
+            lookups++;
+            const browseItem = await fetchBrowseItem(ebayHeaders, t.itemId);
+            if (browseItem) item = normalizeBrowseItem(browseItem, false);
+        }
+        return item ? { ...item, brand: item.brand || t.brand } : t;
     });
-    const supplemented = await Promise.all(missing.map(async tradingItem => {
-        const browseItem = await fetchBrowseItem(ebayHeaders, tradingItem.itemId);
-        const enriched = browseItem ? normalizeBrowseItem(browseItem, false) : tradingItem;
-        if (!enriched.brand) enriched.brand = tradingItem.brand || '';
-        return enriched;
-    }));
-
-    return [...active, ...supplemented];
+    return { items, ok: true };
 }
 
-function isActiveDuplicate(soldItem, activeIds) {
-    if (activeIds.has(soldItem.itemId)) return true;
-    const legacy = legacyIdFromBrowseId(soldItem.itemId);
-    if (legacy && activeIds.has(legacy)) return true;
-    return false;
+async function loadAccount(account, appToken, creds) {
+    const ebayHeaders = { 'Authorization': `Bearer ${appToken}`, 'X-EBAY-C-MARKETPLACE-ID': account.marketplace };
+    const userToken = await getUserToken(account, creds.appId, creds.certId);
+    const [active, sold] = await Promise.all([
+        loadActiveItems(account, ebayHeaders, userToken, creds),
+        loadSoldItems(account, ebayHeaders, userToken, creds)
+    ]);
+    return { active: active.items, sold, ok: active.ok };
+}
+
+const titleKey = (item) => (item.title || '').toLowerCase().replace(/\s+/g, ' ').trim();
+
+// Joins the accounts. A listing that was moved exists on both for a while: the new
+// copy has the same title and is located in Belgium, and only that one is shown.
+function mergeAccounts(current, old) {
+    const movedTitles = new Set(current.active.filter(i => i.country === 'BE').map(titleKey));
+    const active = [...current.active, ...old.active.filter(i => !movedTitles.has(titleKey(i)))];
+    // Newest first, so that the home page shows the latest arrivals.
+    active.sort((a, b) => (Date.parse(b.listedAt) || 0) - (Date.parse(a.listedAt) || 0));
+
+    const activeIds = new Set(active.map(i => legacyIdFromBrowseId(String(i.itemId))));
+    const soldNow = new Set(current.sold.map(titleKey));
+    const sold = [
+        ...current.sold,
+        ...old.sold.filter(i => !movedTitles.has(titleKey(i)) && !soldNow.has(titleKey(i)))
+    ].filter(i => !activeIds.has(legacyIdFromBrowseId(String(i.itemId))));
+    return [...active, ...sold];
+}
+
+// Only what the pages use. Full descriptions and photos are loaded per item.
+function toListJson(items) {
+    const slim = (item, maxImages) => ({
+        itemId: item.itemId,
+        title: item.title,
+        price: item.price && { value: item.price.value, currency: item.price.currency },
+        condition: item.condition,
+        image: item.image?.imageUrl ? { imageUrl: item.image.imageUrl } : undefined,
+        additionalImages: (item.additionalImages || []).slice(0, maxImages).map(i => ({ imageUrl: i.imageUrl })),
+        itemWebUrl: item.itemWebUrl,
+        shortDescription: (item.shortDescription || '').slice(0, 300),
+        brand: item.brand || '',
+        sold: item.sold === true
+    });
+    const full = JSON.stringify(items.map(i => slim(i, 24)));
+    return Buffer.byteLength(full) <= MAX_LIST_BYTES ? full : JSON.stringify(items.map(i => slim(i, 0)));
 }
 
 module.exports = async (req, res) => {
     const APP_ID  = process.env.EBAY_APP_ID;
     const CERT_ID = process.env.EBAY_CERT_ID;
     const DEV_ID  = process.env.EBAY_DEV_ID || '';
-    const SELLER  = process.env.EBAY_SELLER || 'trephemera';
+    const creds = { appId: APP_ID, devId: DEV_ID, certId: CERT_ID };
 
-    const LIST_CACHE = 'public, max-age=300, s-maxage=604800, stale-while-revalidate=86400';
+    const ITEM_CACHE = 'public, max-age=300, s-maxage=604800, stale-while-revalidate=86400';
+    // Visitors always get the stored list at once; it is renewed every 15 minutes.
+    const LIST_CACHE = 'public, max-age=60, s-maxage=900, stale-while-revalidate=86400, stale-if-error=86400';
+    const PARTIAL_CACHE = 'public, max-age=0, s-maxage=300';
 
     function send(status, cacheControl, payload) {
         res.statusCode = status;
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Content-Type', 'application/json');
         res.setHeader('Cache-Control', cacheControl);
-        res.end(JSON.stringify(payload));
+        res.end(typeof payload === 'string' ? payload : JSON.stringify(payload));
     }
 
     if (req.method === 'OPTIONS') {
@@ -551,30 +659,21 @@ module.exports = async (req, res) => {
                     browseItem.image?.imageUrl,
                     ...(browseItem.additionalImages || []).map(x => x.imageUrl)
                 ].filter(Boolean);
-                send(200, LIST_CACHE, { desc: stripHtml(browseItem.description), images });
+                send(200, ITEM_CACHE, { desc: stripHtml(browseItem.description), images });
                 return;
             }
 
-            const userToken = await getUserToken(APP_ID, CERT_ID);
             const legacyId = legacyIdFromBrowseId(itemId);
-            if (userToken && legacyId) {
-                const getItemXml = `<?xml version="1.0" encoding="utf-8"?>
-<GetItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-  <ItemID>${legacyId}</ItemID>
-  <DetailLevel>ReturnAll</DetailLevel>
-</GetItemRequest>`;
-                const response = await tradingCall('GetItem', getItemXml, userToken, APP_ID, DEV_ID, CERT_ID);
-                if (extractTag(response, 'Ack') === 'Success') {
-                    const block = response.match(/<Item>([\s\S]*?)<\/Item>/i)?.[1];
-                    if (block) {
-                        const normalized = normalizeTradingSoldItem(block);
-                        const images = [
-                            normalized.image?.imageUrl,
-                            ...normalized.additionalImages.map(x => x.imageUrl)
-                        ].filter(Boolean);
-                        send(200, LIST_CACHE, { desc: normalized.shortDescription, images });
-                        return;
-                    }
+            for (const account of /^\d+$/.test(legacyId) ? ACCOUNTS : []) {
+                const userToken = await getUserToken(account, APP_ID, CERT_ID);
+                const item = userToken && await fetchTradingItem(account, legacyId, userToken, creds);
+                if (item) {
+                    const images = [
+                        item.image?.imageUrl,
+                        ...item.additionalImages.map(x => x.imageUrl)
+                    ].filter(Boolean);
+                    send(200, ITEM_CACHE, { desc: item.shortDescription, images });
+                    return;
                 }
             }
 
@@ -590,7 +689,7 @@ module.exports = async (req, res) => {
                             cached.image?.imageUrl,
                             ...(cached.additionalImages || []).map(x => x.imageUrl)
                         ].filter(Boolean);
-                        send(200, LIST_CACHE, { desc: cached.shortDescription, images });
+                        send(200, ITEM_CACHE, { desc: stripHtml(cached.shortDescription), images });
                         return;
                     }
                 } catch (err) {
@@ -601,56 +700,14 @@ module.exports = async (req, res) => {
             throw new Error('Item not found');
         }
 
-        const categories = ['281', '1', '371'];
-        const sellerFilter = `sellers:%7B${SELLER}%7D`;
-        const results = await Promise.all(categories.map(catId =>
-            fetch(
-                `https://api.ebay.com/buy/browse/v1/item_summary/search?category_ids=${catId}&filter=${sellerFilter}&limit=200`,
-                { headers: ebayHeaders }
-            ).then(r => r.json())
-        ));
-
-        const unique = new Map();
-        for (const data of results) {
-            if (data.itemSummaries) {
-                for (const item of data.itemSummaries) unique.set(item.itemId, item);
-            }
-        }
-
-        const active = Array.from(unique.values());
-
-        // These two are independent of each other — run them concurrently instead
-        // of waiting for active-listing enrichment to finish before even starting
-        // the sold-items lookup. Cached (permanently stored) sold items are loaded
-        // in parallel too, since they don't depend on either eBay call.
-        const [enrichedActive, liveSold, cachedSold] = await Promise.all([
-            enrichActiveListings(active, ebayHeaders, APP_ID, DEV_ID, CERT_ID),
-            fetchSoldItems(APP_ID, DEV_ID, CERT_ID, ebayHeaders),
-            loadCachedSoldItems()
+        const [current, old] = await Promise.all([
+            loadAccount(NEW_ACCOUNT, token, creds),
+            loadAccount(OLD_ACCOUNT, token, creds)
         ]);
-
-        const activeIds = new Set();
-        for (const item of enrichedActive) {
-            activeIds.add(item.itemId);
-            const legacy = legacyIdFromBrowseId(item.itemId);
-            if (legacy) activeIds.add(legacy);
-        }
-
-        // Persist the freshly-fetched sold items before responding, so they survive
-        // once eBay's 60-day SoldList window passes them by. Awaited (not
-        // fire-and-forget) because some serverless runtimes can suspend the
-        // function as soon as the response is sent.
-        await persistSoldItems(liveSold);
-
-        const mergedSold = dedupeSoldById(cachedSold, liveSold)
-            .filter(i => !isActiveDuplicate(i, activeIds));
-
-        // Migrate any sold item (live or cache-only) that isn't on Blob storage
-        // yet. Cheap no-op for anything already migrated, so this scales fine
-        // even though it runs on every request.
-        const finalSold = await backfillImageMigration(mergedSold);
-
-        send(200, LIST_CACHE, [...enrichedActive, ...finalSold]);
+        const items = mergeAccounts(current, old);
+        if (!items.length) throw new Error('No items received from eBay');
+        // If eBay only answered in part, try again soon instead of keeping the gap.
+        send(200, current.ok && old.ok ? LIST_CACHE : PARTIAL_CACHE, toListJson(items));
 
     } catch (err) {
         send(500, 'no-store', { error: err.message });

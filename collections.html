@@ -526,89 +526,16 @@
     </div>
 </footer>
 
+<script src="/brands.js"></script>
 <script>
 'use strict';
 
-const CFG = { seller: 'trephemera' };
+const CFG = { seller: 'evintagewatches4u' };
 const EBAY_URL = `https://www.ebay.com/usr/${CFG.seller}`;
 
 function ebayImg(url, size) {
     if (!url) return url;
     return url.replace('/thumbs/images/', '/images/').replace(/s-l\d+(?=\.(jpg|jpeg|png|webp|avif)(\?|$))/i, 's-l' + size);
-}
-
-const BRANDS = [
-    { key:'rolex', label:'Rolex', terms:['rolex'] },
-    { key:'patek-philippe', label:'Patek Philippe', terms:['patek philippe','patek'] },
-    { key:'audemars-piguet', label:'Audemars Piguet', terms:['audemars piguet','audemars',' ap '] },
-    { key:'vacheron-constantin', label:'Vacheron Constantin', terms:['vacheron constantin','vacheron'] },
-    { key:'richard-mille', label:'Richard Mille', terms:['richard mille'] },
-    { key:'a-lange', label:'A. Lange & Söhne', terms:['lange & söhne','lange & sohne','a. lange','a lange'] },
-    { key:'iwc', label:'IWC Schaffhausen', terms:['iwc schaffhausen','iwc'] },
-    { key:'jaeger-lecoultre', label:'Jaeger-LeCoultre', terms:['jaeger-lecoultre','jaeger lecoultre','jaeger'] },
-    { key:'breguet', label:'Breguet', terms:['breguet'] },
-    { key:'omega', label:'Omega', terms:['omega'] },
-    { key:'baume-mercier', label:'Baume & Mercier', terms:['baume & mercier','baume et mercier','baume mercier','baume'] },
-    { key:'cartier', label:'Cartier', terms:['cartier'] },
-    { key:'christophe-claret', label:'Christophe Claret', terms:['christophe claret','christophe'] },
-    { key:'de-bethune', label:'De Bethune', terms:['de bethune'] },
-    { key:'greubel-forsey', label:'Greubel Forsey', terms:['greubel forsey','greubel'] },
-    { key:'tag-heuer', label:'Tag Heuer', terms:['tag heuer','tag-heuer'] },
-    { key:'universal-geneve', label:'Universal Genève', terms:['universal genève','universal geneve'] },
-    { key:'van-cleef-arpels', label:'Van Cleef & Arpels', terms:['van cleef & arpels','van cleef and arpels','van cleef'] },
-    { key:'girard-perregaux', label:'Girard-Perregaux', terms:['girard-perregaux','girard perregaux'] },
-    { key:'ulysse-nardin', label:'Ulysse Nardin', terms:['ulysse nardin'] }
-];
-const BRAND_ALIASES = {
-    'christophe': { key:'christophe-claret', label:'Christophe Claret' },
-    'de':         { key:'de-bethune',        label:'De Bethune' },
-    'greubel':    { key:'greubel-forsey',    label:'Greubel Forsey' },
-    'tag':        { key:'tag-heuer',         label:'Tag Heuer' },
-    'universal':  { key:'universal-geneve',  label:'Universal Genève' },
-    'van':        { key:'van-cleef-arpels',  label:'Van Cleef & Arpels' },
-    'girard':     { key:'girard-perregaux',  label:'Girard-Perregaux' },
-    'ulysse':     { key:'ulysse-nardin',     label:'Ulysse Nardin' }
-};
-const STOPWORDS = new Set(['the','a','an','rare','vintage','original','genuine','authentic','official','new','old','antique','set','lot','watch','watches']);
-function slugify(s) { return s.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'') || 'other'; }
-// Normalizes any casing eBay/sellers throw at us ("BREITLING", "zenith") to "Breitling", "Zenith".
-function toTitleCase(s) {
-    return (s || '').toLowerCase().replace(/\b([a-zà-ÿ])/gi, c => c.toUpperCase());
-}
-function detectBrand(title) {
-    const t = (title || '').toLowerCase();
-    for (const b of BRANDS) if (b.terms.some(s => t.includes(s))) return { key:b.key, label:b.label };
-    const words = (title || '').replace(/[^A-Za-z0-9&.\- ]/g,' ').split(/\s+/).filter(Boolean);
-    for (let i = 0; i < words.length - 1; i++) {
-        const pair = (words[i] + ' ' + words[i + 1]).toLowerCase();
-        for (const b of BRANDS) if (b.terms.some(s => pair.includes(s) || s.includes(pair))) return { key:b.key, label:b.label };
-    }
-    const first = words.find(w => !STOPWORDS.has(w.toLowerCase())) || words[0] || 'Other';
-    const alias = BRAND_ALIASES[first.toLowerCase()];
-    if (alias) return alias;
-    const label = toTitleCase(first);
-    return { key: slugify(label), label };
-}
-// Brand came straight from eBay (item specific / aspect) — trust it over the title.
-// Still run it through BRANDS so casing/grouping stays consistent with everything
-// else (e.g. if eBay returns "ROLEX" it still lands on the same "Rolex" bucket).
-function matchKnownBrand(apiBrand) {
-    const t = apiBrand.toLowerCase().trim();
-    for (const b of BRANDS) {
-        if (t === b.label.toLowerCase() || b.terms.some(s => t.includes(s))) return { key:b.key, label:b.label };
-    }
-    const label = toTitleCase(apiBrand.trim());
-    return { key: slugify(label), label };
-}
-function stripBrandFromTitle(title, brandLabel) {
-    if (!title || !brandLabel) return title;
-    const pattern = brandLabel
-        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-        .replace(/[éè]/gi, '[eéè]')
-        .replace(/-/g, '[ -]?')
-        .replace(/&/g, '(?:&|and)');
-    const regex = new RegExp('^' + pattern + '\\s*', 'i');
-    return title.replace(regex, '');
 }
 
 /* ── Fallback data ──────────────────────────────────────────── */
@@ -697,6 +624,10 @@ let currentSort   = 'default';
 let currentView   = 'cards';
 try { currentView = sessionStorage.getItem('trephemera-view') || 'cards'; } catch(e) {}
 
+// EUR listings are sorted at their approximate USD price while both accounts are shown.
+function sortPrice(it) {
+    return parsePrice(it.price) * (/^(EUR|€)/.test(it.price || '') ? 1.1 : 1);
+}
 function parsePrice(priceStr) {
     if (!priceStr) return 0;
     return parseFloat(priceStr.replace(/[^0-9.-]+/g,'')) || 0;
@@ -721,15 +652,43 @@ function renderSkeleton(count = 8) {
 }
 
 /* ── Render grid ────────────────────────────────────────────── */
+// Cards are added in batches as the visitor scrolls: with over 1,000 items, drawing
+// them all at once is slow on phones.
+const BATCH = 60;
+let shown = [], shownCount = 0;
+const moreObserver = new IntersectionObserver(es => {
+    if (es.some(e => e.isIntersecting)) appendBatch();
+}, { rootMargin: '1200px' });
+const descObserver = new IntersectionObserver(es => es.forEach(e => {
+    if (!e.isIntersecting) return;
+    descObserver.unobserve(e.target);
+    if (currentView === 'row') loadRowDesc(ALL[+e.target.dataset.idx]);
+}), { rootMargin: '300px' });
+
 function renderGrid(items) {
+    moreObserver.disconnect();
+    descObserver.disconnect();
+    shown = items;
+    shownCount = 0;
+    document.getElementById('collection-grid').innerHTML = '';
+    document.getElementById('visible-count').textContent = items.length;
+    appendBatch();
+}
+function appendBatch() {
+    moreObserver.disconnect();
     const grid = document.getElementById('collection-grid');
-    grid.innerHTML = items.map((it, i) => {
+    const batch = shown.slice(shownCount, shownCount + BATCH);
+    if (!batch.length) return;
+    shownCount += batch.length;
+    grid.insertAdjacentHTML('beforeend', batch.map((it, i) => {
+        const title        = esc(it.title);
+        const brand        = esc(it.bl);
         const soldBanner   = it.sold ? `<div class="sold-banner" aria-hidden="true">Sold</div>` : '';
         const imgFilter    = it.sold ? 'filter:grayscale(100%);' : '';
         const priceDisplay = it.sold ? '' : `<div class="card-price">${it.price}</div>`;
-        const brandText    = it.sold ? `${it.bl} · Sold` : it.bl;
-        const descSnippet  = (it.desc || '').trim();
-        const fullLabel    = `${it.bl}: ${it.title}${it.sold ? ' — Sold' : ''}`;
+        const brandText    = it.sold ? `${brand} · Sold` : brand;
+        const descSnippet  = esc((it.desc || '').trim());
+        const fullLabel    = `${brand}: ${title}${it.sold ? ' — Sold' : ''}`;
 
         return `
         <article class="item-card" data-brand="${it.bk}" data-idx="${ALL.indexOf(it)}"
@@ -739,44 +698,47 @@ function renderGrid(items) {
             <div class="card-img-wrap">
                 ${soldBanner}
                 ${it.images.length
-                    ? `<img src="${ebayImg(it.images[0],500)}" class="card-img" alt="${it.bl} – ${it.title}" style="${imgFilter}" loading="lazy" decoding="async">`
+                    ? `<img src="${ebayImg(it.images[0],500)}" class="card-img" alt="${brand} – ${title}" style="${imgFilter}" loading="lazy" decoding="async">`
                     : `<div class="card-placeholder">${watchSVG(60)}</div>`}
                 <div class="card-cta" aria-hidden="true">View Details</div>
             </div>
             <div class="card-body">
                 <div class="card-brand">${brandText}</div>
-                <div class="card-title">${it.title}</div>
+                <div class="card-title">${title}</div>
                 <div class="card-desc">${descSnippet}</div>
-                <div class="card-foot">${priceDisplay}<div class="card-type">${it.type}</div></div>
+                <div class="card-foot">${priceDisplay}<div class="card-type">${esc(it.type)}</div></div>
                 <span class="card-row-btn" aria-hidden="true">View Details
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
                 </span>
             </div>
         </article>`;
-    }).join('');
-
-    document.getElementById('visible-count').textContent = items.length;
-
-    grid.querySelectorAll('.item-card').forEach(c => {
+    }).join(''));
+    const cards = [...grid.children].slice(-batch.length);
+    cards.forEach(c => {
         c.addEventListener('click', () => openModal(+c.dataset.idx));
         c.addEventListener('keydown', e => {
             if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openModal(+c.dataset.idx); }
         });
+        descObserver.observe(c);
     });
+    if (shownCount < shown.length) moreObserver.observe(cards[cards.length - 1]);
 }
 
-/* ── Load descriptions for row view (parallel, fire-and-forget) ── */
-function loadRowDescs(items) {
-    items.forEach(async it => {
-        if (it.desc || !it.itemId) return;
-        try {
-            const full = await fetchFullItem(it.itemId);
-            if (!full?.desc) return;
-            it.desc = stripHtml(full.desc).trim();
-            const el = document.querySelector(`.item-card[data-idx="${ALL.indexOf(it)}"] .card-desc`);
-            if (el) el.textContent = it.desc;
-        } catch(_) {}
-    });
+/* ── Load a description for row view once its card is near the screen ── */
+async function loadRowDesc(it) {
+    if (!it || it.fullDesc || !it.itemId) return;
+    try {
+        const full = await fetchFullItem(it.itemId);
+        if (!full?.desc) return;
+        it.desc = stripHtml(full.desc).trim();
+        it.fullDesc = true;
+        const el = document.querySelector(`.item-card[data-idx="${ALL.indexOf(it)}"] .card-desc`);
+        if (el) el.textContent = it.desc;
+    } catch(_) {}
+}
+function observeDescs() {
+    descObserver.disconnect();
+    document.querySelectorAll('#collection-grid .item-card').forEach(c => descObserver.observe(c));
 }
 
 /* ── View switching ─────────────────────────────────────────── */
@@ -797,8 +759,7 @@ function setView(view) {
     if (ann) ann.textContent = labels[view] + ' active';
 
     if (view === 'row') {
-        const visible = ALL.filter(it => currentFilter === 'all' || it.bk === currentFilter);
-        loadRowDescs(visible);
+        observeDescs();
     }
 }
 
@@ -817,8 +778,8 @@ function updateView() {
         if (currentSort !== 'sold-only') {
             filtered.sort((a, b) => {
                 if (a.sold !== b.sold) return a.sold ? 1 : -1;
-                if (currentSort === 'price-asc')  return parsePrice(a.price) - parsePrice(b.price);
-                if (currentSort === 'price-desc') return parsePrice(b.price) - parsePrice(a.price);
+                if (currentSort === 'price-asc')  return sortPrice(a) - sortPrice(b);
+                if (currentSort === 'price-desc') return sortPrice(b) - sortPrice(a);
                 if (currentSort === 'brand-asc')  return a.bl.localeCompare(b.bl);
                 if (currentSort === 'title-asc')  return a.title.localeCompare(b.title);
                 return 0;
@@ -830,7 +791,7 @@ function updateView() {
         grid.classList.remove('filtering', 'view-list', 'view-row');
         if (currentView !== 'cards') grid.classList.add(`view-${currentView}`);
 
-        if (currentView === 'row') loadRowDescs(filtered);
+        observeDescs();
     }, 180);
 }
 
@@ -856,7 +817,7 @@ function buildDropdowns(items) {
     ];
 
     select.innerHTML = options.map(o =>
-        `<option value="${o.key}">${o.label} (${o.count})</option>`
+        `<option value="${esc(o.key)}">${esc(o.label)} (${o.count})</option>`
     ).join('');
 
     select.value = currentFilter;
@@ -1022,14 +983,14 @@ function openModal(idx) {
 
     document.getElementById('modal-meta').innerHTML = `
         <div class="meta-item"><span class="meta-label">Status / Price</span>${priceEl}</div>
-        <div class="meta-item"><span class="meta-label">Condition</span><span class="meta-val">${it.type||'See Listing'}</span></div>`;
+        <div class="meta-item"><span class="meta-label">Condition</span><span class="meta-val">${esc(it.type||'See Listing')}</span></div>`;
 
     document.getElementById('desc-body').innerHTML =
-        it.desc || '<span style="color:var(--muted);font-style:italic;font-size:0.9em;">Loading description…</span>';
+        esc(it.desc) || '<span style="color:var(--muted);font-style:italic;font-size:0.9em;">Loading description…</span>';
 
     document.getElementById('modal-footer').innerHTML = it.sold
         ? `<div style="text-align:center;color:var(--muted);font-size:1.1rem;letter-spacing:2px;text-transform:uppercase;">This item has been sold</div>`
-        : `<a href="${it.url||EBAY_URL}" target="_blank" rel="noopener" class="buy-btn">View &amp; Buy on eBay <svg viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg></a>`;
+        : `<a href="${esc(it.url||EBAY_URL)}" target="_blank" rel="noopener" class="buy-btn">View &amp; Buy on eBay <svg viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg></a>`;
 
     document.getElementById('details-scroll').scrollTop = 0;
     backdrop.classList.add('open');
@@ -1042,7 +1003,7 @@ function openModal(idx) {
             if (full.desc) {
                 const clean = stripHtml(full.desc).trim();
                 if (el) el.textContent = clean;
-                it.desc = it.desc || clean; // cache for row view
+                it.desc = clean; it.fullDesc = true; // cache for row view
                 // Also update the card-desc element if it's visible in the grid
                 const cardEl = document.querySelector(`.item-card[data-idx="${ALL.indexOf(it)}"] .card-desc`);
                 if (cardEl && !cardEl.textContent.trim()) cardEl.textContent = clean;
