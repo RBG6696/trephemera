@@ -593,7 +593,12 @@ async function loadAccount(account, appToken, creds, previous) {
     return { active: active.items, sold: sold.items, saveSold: sold.save, ok: active.ok };
 }
 
-const titleKey = (item) => (item.title || '').toLowerCase().replace(/\s+/g, ' ').trim();
+// Same words, same item: some stored titles still have "&amp;" for "&".
+const titleKey = (item) => decodeEntities(item.title).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+// Stored as sold by an earlier version of this site, but only moved to the new
+// account under a slightly different title, so the title can't match them.
+const NEVER_SOLD = new Set(['398196646215']);
 
 // Joins the accounts. A listing that was moved exists on both for a while: the new
 // copy has the same title and is located in Belgium, and only that one is shown.
@@ -608,7 +613,8 @@ function mergeAccounts(current, old) {
     const sold = [
         ...current.sold,
         // Everything on the old account is in Belgium; its older records don't say so.
-        ...old.sold.filter(i => !movedTitles.has(titleKey(i)) && !soldNow.has(titleKey(i)))
+        ...old.sold.filter(i => !movedTitles.has(titleKey(i)) && !soldNow.has(titleKey(i))
+                && !NEVER_SOLD.has(legacyIdFromBrowseId(String(i.itemId))))
             .map(i => ({ ...i, country: i.country || 'BE' }))
     ].filter(i => !activeIds.has(legacyIdFromBrowseId(String(i.itemId))));
     return [...active, ...sold];

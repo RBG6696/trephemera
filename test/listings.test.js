@@ -201,3 +201,15 @@ test('gives the location, and only the newest items to the home page', async () 
     const all = (await get()).json;
     assert.deepEqual([...new Set(all.map(i => i.country))].sort(), ['BE', 'LB']);
 });
+test('old false "sold" records stay hidden once their originals have moved', async () => {
+    const moved = { ...movedNew, id: '9950', title: 'VAN CLEEF & ARPELS 1987 Catalogue' };
+    reset();
+    world.active.evintagewatches4u = [...world.active.evintagewatches4u, moved];
+    world.search.evintagewatches4u = [...world.search.evintagewatches4u, moved];
+    const record = (id, title) => store.set(`sold:item:${id}`, { itemId: id, title, price: { value: '1', currency: 'EUR' }, sold: true });
+    record('1950', 'VAN CLEEF &amp; ARPELS 1987 Catalogue');
+    record('398196646215', 'Bezel');
+    record('1951', 'Really sold');
+    sets.set('sold:index', new Set(['1950', '398196646215', '1951']));
+    assert.deepEqual((await get()).json.filter(i => i.sold).map(i => i.title), ['Really sold']);
+});
