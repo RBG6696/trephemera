@@ -15,6 +15,8 @@
 
 const { Redis } = require('@upstash/redis');
 const { put } = require('@vercel/blob');
+const { waitUntil } = require('@vercel/functions');
+const zlib = require('node:zlib');
 
 let cachedAppToken = null;
 let appTokenExpiry = 0;
@@ -51,6 +53,13 @@ const [NEW_ACCOUNT, OLD_ACCOUNT] = ACCOUNTS;
 // limit or the function's time. What is left over is done on the next refreshes.
 const MAX_ITEM_LOOKUPS = 20;
 const MAX_IMAGE_COPIES = 15;
+// Reading everything from eBay takes many seconds, so visitors get the last finished
+// list from Redis and it is rebuilt behind the scenes once it is this old.
+const SNAPSHOT_FRESH_MS = 15 * 60 * 1000;
+// Older than this, a visitor waits for a new list instead.
+const SNAPSHOT_MAX_MS = 7 * 24 * 3600 * 1000;
+// Previews share the live site's Redis, so each keeps a list of its own.
+const SNAPSHOT_KEY = `list:v1:${process.env.VERCEL_ENV || 'development'}`;
 // Vercel refuses responses over 4.5 MB.
 const MAX_LIST_BYTES = 4000000;
 const OAUTH_SCOPE = process.env.EBAY_OAUTH_SCOPES || 'https://api.ebay.com/oauth/api_scope';
@@ -315,6 +324,7 @@ function normalizeTradingSoldItem(block) {
         itemWebUrl: decodeEntities(extractTag(block, 'ViewItemURL')),
         shortDescription: stripHtml(extractTag(block, 'Description')) || '',
         brand: decodeEntities(extractItemSpecific(block, BRAND_ASPECT_NAMES)),
+        country: extractTag(block, 'Country') || undefined,
         listedAt: extractTag(block, 'StartTime') || undefined,
         sold: true
     };
@@ -487,7 +497,8 @@ async function fetchTradingItem(account, legacyId, userToken, creds) {
 }
 
 // Everything ever sold on one account: our own permanent record, plus what eBay
-// reports for the last 60 days. Details and photo copies are made once per item.
+// reports for the last 60 days. `save` completes the records: it is slow, so it runs
+// after the visitor has the list, and its details show from the next refresh on.
 async function loadSoldItems(account, ebayHeaders, userToken, creds) {
     const [cached, live] = await Promise.all([
         loadCachedSoldItems(account),
@@ -495,24 +506,21 @@ async function loadSoldItems(account, ebayHeaders, userToken, creds) {
     ]);
     const known = new Set(cached.map(i => legacyIdFromBrowseId(String(i.itemId))));
     const fresh = dedupeSoldById(live).filter(i => !known.has(String(i.itemId)));
+    const records = dedupeSoldById(cached);
 
-    const detailed = await mapLimit(fresh.slice(0, MAX_ITEM_LOOKUPS), 8,
-        item => enrichSoldItem(account, item, ebayHeaders, userToken, creds));
-    const records = dedupeSoldById([...cached, ...detailed]);
-
-    const changed = new Map(detailed.map(i => [i.itemId, i]));
-    if (blobConfigured()) {
-        const waiting = records.filter(i => i.image?.imageUrl && !isBlobUrl(i.image.imageUrl)).slice(0, MAX_IMAGE_COPIES);
+    const save = async () => {
+        const detailed = await mapLimit(fresh.slice(0, MAX_ITEM_LOOKUPS), 8,
+            item => enrichSoldItem(account, item, ebayHeaders, userToken, creds));
+        // Details are saved before the photos, in case the function is stopped.
+        await persistSoldItems(account, detailed);
+        if (!blobConfigured()) return;
+        const waiting = [...records, ...detailed]
+            .filter(i => i.image?.imageUrl && !isBlobUrl(i.image.imageUrl))
+            .slice(0, MAX_IMAGE_COPIES);
         const copied = await mapLimit(waiting, 4, item => copyImagesToBlob(item, account.maxSoldImages));
-        copied.forEach(item => {
-            records[records.findIndex(r => r.itemId === item.itemId)] = item;
-            changed.set(item.itemId, item);
-        });
-    }
-    // Saved before responding, because the runtime may stop once the response is sent.
-    await persistSoldItems(account, [...changed.values()]);
-
-    return [...records, ...fresh.slice(MAX_ITEM_LOOKUPS)];
+        await persistSoldItems(account, copied);
+    };
+    return { items: [...records, ...fresh], save };
 }
 
 // Public search, all pages of every category. `ok` is false if any request failed.
@@ -550,7 +558,7 @@ async function searchListings(account, ebayHeaders) {
 
 // eBay's public search runs behind: it misses new listings and keeps ended ones.
 // The account's own active list is exact, so with a token it decides what is shown.
-async function loadActiveItems(account, ebayHeaders, userToken, creds) {
+async function loadActiveItems(account, ebayHeaders, userToken, creds, previous) {
     const [search, own] = await Promise.all([
         searchListings(account, ebayHeaders),
         userToken ? fetchActiveViaTrading(account, userToken, creds) : null
@@ -562,6 +570,9 @@ async function loadActiveItems(account, ebayHeaders, userToken, creds) {
     const unique = own.filter(t => !seen.has(t.itemId) && seen.add(t.itemId));
     const items = await mapLimit(unique, 8, async (t) => {
         let item = search.byId.get(String(t.itemId));
+        // Looked up on an earlier refresh: only the price can have changed.
+        const before = previous.get(String(t.itemId));
+        if (!item && before?.country) item = { ...before, price: t.price || before.price, title: t.title, sold: false };
         if (!item && lookups < MAX_ITEM_LOOKUPS) {
             lookups++;
             const browseItem = await fetchBrowseItem(ebayHeaders, t.itemId);
@@ -572,14 +583,14 @@ async function loadActiveItems(account, ebayHeaders, userToken, creds) {
     return { items, ok: true };
 }
 
-async function loadAccount(account, appToken, creds) {
+async function loadAccount(account, appToken, creds, previous) {
     const ebayHeaders = { 'Authorization': `Bearer ${appToken}`, 'X-EBAY-C-MARKETPLACE-ID': account.marketplace };
     const userToken = await getUserToken(account, creds.appId, creds.certId);
     const [active, sold] = await Promise.all([
-        loadActiveItems(account, ebayHeaders, userToken, creds),
+        loadActiveItems(account, ebayHeaders, userToken, creds, previous),
         loadSoldItems(account, ebayHeaders, userToken, creds)
     ]);
-    return { active: active.items, sold, ok: active.ok };
+    return { active: active.items, sold: sold.items, saveSold: sold.save, ok: active.ok };
 }
 
 const titleKey = (item) => (item.title || '').toLowerCase().replace(/\s+/g, ' ').trim();
@@ -596,7 +607,9 @@ function mergeAccounts(current, old) {
     const soldNow = new Set(current.sold.map(titleKey));
     const sold = [
         ...current.sold,
+        // Everything on the old account is in Belgium; its older records don't say so.
         ...old.sold.filter(i => !movedTitles.has(titleKey(i)) && !soldNow.has(titleKey(i)))
+            .map(i => ({ ...i, country: i.country || 'BE' }))
     ].filter(i => !activeIds.has(legacyIdFromBrowseId(String(i.itemId))));
     return [...active, ...sold];
 }
@@ -613,10 +626,66 @@ function toListJson(items) {
         itemWebUrl: item.itemWebUrl,
         shortDescription: (item.shortDescription || '').slice(0, 300),
         brand: item.brand || '',
+        country: item.country || '',
+        listedAt: item.listedAt,
         sold: item.sold === true
     });
     const full = JSON.stringify(items.map(i => slim(i, 24)));
     return Buffer.byteLength(full) <= MAX_LIST_BYTES ? full : JSON.stringify(items.map(i => slim(i, 0)));
+}
+
+async function readSnapshot() {
+    const client = getRedis();
+    if (!client) return null;
+    try {
+        const saved = await client.get(SNAPSHOT_KEY);
+        if (!saved?.data) return null;
+        const list = zlib.gunzipSync(Buffer.from(saved.data, 'base64')).toString();
+        return { age: Date.now() - saved.at, list };
+    } catch (err) {
+        console.error('Snapshot read failed:', err.message);
+        return null;
+    }
+}
+
+// Builds the list from eBay and stores it. `after` holds the work that can wait.
+async function buildList(creds, snapshot) {
+    const token = await getAppToken(creds.appId, creds.certId);
+    const previous = new Map((snapshot ? JSON.parse(snapshot.list) : [])
+        .filter(i => !i.sold)
+        .map(i => [legacyIdFromBrowseId(String(i.itemId)), i]));
+    const [current, old] = await Promise.all([
+        loadAccount(NEW_ACCOUNT, token, creds, previous),
+        loadAccount(OLD_ACCOUNT, token, creds, previous)
+    ]);
+    const items = mergeAccounts(current, old);
+    if (!items.length) throw new Error('No items received from eBay');
+
+    const list = toListJson(items);
+    const ok = current.ok && old.ok;
+    const after = async () => {
+        const client = getRedis();
+        // A list with gaps never replaces a complete one.
+        if (client && (ok || !snapshot)) {
+            const data = zlib.gzipSync(list).toString('base64');
+            await client.set(SNAPSHOT_KEY, { at: Date.now() - (ok ? 0 : SNAPSHOT_FRESH_MS), data })
+                .catch(err => console.error('Snapshot write failed:', err.message));
+        }
+        await current.saveSold();
+        await old.saveSold();
+    };
+    return { list, ok, after };
+}
+
+async function refreshInBackground(creds, snapshot) {
+    try {
+        // One refresh at a time, however many visitors there are.
+        if (!await getRedis().set(`${SNAPSHOT_KEY}:lock`, 1, { nx: true, ex: 300 })) return;
+        const { after } = await buildList(creds, snapshot);
+        await after();
+    } catch (err) {
+        console.error('List refresh failed:', err.message);
+    }
 }
 
 module.exports = async (req, res) => {
@@ -626,9 +695,9 @@ module.exports = async (req, res) => {
     const creds = { appId: APP_ID, devId: DEV_ID, certId: CERT_ID };
 
     const ITEM_CACHE = 'public, max-age=300, s-maxage=604800, stale-while-revalidate=86400';
-    // Visitors always get the stored list at once; it is renewed every 15 minutes.
-    const LIST_CACHE = 'public, max-age=60, s-maxage=900, stale-while-revalidate=86400, stale-if-error=86400';
-    const PARTIAL_CACHE = 'public, max-age=0, s-maxage=300';
+    const LIST_CACHE = 'public, max-age=60, s-maxage=300, stale-while-revalidate=86400, stale-if-error=86400';
+    // For an old or incomplete list: a newer one is on its way.
+    const SHORT_CACHE = 'public, max-age=0, s-maxage=30, stale-while-revalidate=86400, stale-if-error=86400';
 
     function send(status, cacheControl, payload) {
         res.statusCode = status;
@@ -646,13 +715,13 @@ module.exports = async (req, res) => {
     }
 
     try {
-        const token = await getAppToken(APP_ID, CERT_ID);
-        const ebayHeaders = { 'Authorization': `Bearer ${token}`, 'X-EBAY-C-MARKETPLACE-ID': 'EBAY_BE' };
-
         const url = new URL(req.url, 'http://localhost');
         const itemId = url.searchParams.get('itemId');
 
         if (itemId) {
+            const token = await getAppToken(APP_ID, CERT_ID);
+            const ebayHeaders = { 'Authorization': `Bearer ${token}`, 'X-EBAY-C-MARKETPLACE-ID': 'EBAY_BE' };
+
             const browseItem = await fetchBrowseItem(ebayHeaders, itemId);
             if (browseItem) {
                 const images = [
@@ -700,14 +769,21 @@ module.exports = async (req, res) => {
             throw new Error('Item not found');
         }
 
-        const [current, old] = await Promise.all([
-            loadAccount(NEW_ACCOUNT, token, creds),
-            loadAccount(OLD_ACCOUNT, token, creds)
-        ]);
-        const items = mergeAccounts(current, old);
-        if (!items.length) throw new Error('No items received from eBay');
-        // If eBay only answered in part, try again soon instead of keeping the gap.
-        send(200, current.ok && old.ok ? LIST_CACHE : PARTIAL_CACHE, toListJson(items));
+        // ?limit=6 is the home page: the newest items only, so that it loads at once.
+        const limit = parseInt(url.searchParams.get('limit'), 10);
+        const cut = (list) => limit > 0 ? JSON.stringify(JSON.parse(list).slice(0, limit)) : list;
+
+        const snapshot = await readSnapshot();
+        if (snapshot && snapshot.age < SNAPSHOT_MAX_MS) {
+            const fresh = snapshot.age < SNAPSHOT_FRESH_MS;
+            if (!fresh) waitUntil(refreshInBackground(creds, snapshot));
+            send(200, fresh ? LIST_CACHE : SHORT_CACHE, cut(snapshot.list));
+            return;
+        }
+
+        const { list, ok, after } = await buildList(creds, null);
+        waitUntil(after().catch(err => console.error('Saving failed:', err.message)));
+        send(200, ok ? LIST_CACHE : SHORT_CACHE, cut(list));
 
     } catch (err) {
         send(500, 'no-store', { error: err.message });

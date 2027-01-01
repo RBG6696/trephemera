@@ -9,6 +9,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link rel="preconnect" href="https://i.ebayimg.com" crossorigin>
+    <link rel="preload" href="/api/ebay-listings" as="fetch" crossorigin="anonymous">
     <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,500;0,600;1,300;1,400;1,500&display=swap" rel="stylesheet">
     <style>
         :root {
@@ -347,6 +348,7 @@
         @media (max-width:640px) {
             .nav-links { display:none; }
             .nav-toggle { display:flex; }
+            .filter-section { position:static; }
             footer { flex-direction:column; text-align:center; }
             .controls-bar { flex-direction:column; gap:12px; }
             .control-group { width:100%; min-width:100%; }
@@ -404,6 +406,11 @@
                 <div class="control-group">
                     <label for="filter-select" class="control-label">Brand</label>
                     <select class="filter-select" id="filter-select" aria-label="Filter by brand"></select>
+                </div>
+
+                <div class="control-group">
+                    <label for="location-select" class="control-label">Location</label>
+                    <select class="filter-select" id="location-select" aria-label="Filter by location"></select>
                 </div>
 
                 <div class="control-group">
@@ -540,13 +547,13 @@ function ebayImg(url, size) {
 
 /* ── Fallback data ──────────────────────────────────────────── */
 const DATA = [
-    { bk:'rolex', bl:'Rolex', title:'Oyster Perpetual Datejust Vintage Catalogue 2018', price:'€85.00', type:'Vintage Catalogue', images:[], sold:false,
+    { bk:'rolex', bl:'Rolex', title:'Oyster Perpetual Datejust Vintage Catalogue 2018', price:'€85.00', type:'Vintage Catalogue', images:[], loc:'other', locLabel:'Other', sold:false,
       desc:'An official Rolex technical catalogue for the Oyster Perpetual Datejust range, documenting the complete lineup with reference numbers, case specifications and movement details.' },
-    { bk:'rolex', bl:'Rolex', title:'Submariner 50th Anniversary Collector Brochure', price:'€140.00', type:'Collector Brochure', images:[], sold:true,
+    { bk:'rolex', bl:'Rolex', title:'Submariner 50th Anniversary Collector Brochure', price:'€140.00', type:'Collector Brochure', images:[], loc:'other', locLabel:'Other', sold:true,
       desc:'Original Rolex collector brochure commemorating the 50th anniversary of the Submariner, with historical timeline and limited edition reference documentation.' },
-    { bk:'patek-philippe', bl:'Patek Philippe', title:'Nautilus 40th Anniversary Collector Brochure', price:'€185.00', type:'Collector Brochure', images:[], sold:false,
+    { bk:'patek-philippe', bl:'Patek Philippe', title:'Nautilus 40th Anniversary Collector Brochure', price:'€185.00', type:'Collector Brochure', images:[], loc:'other', locLabel:'Other', sold:false,
       desc:'Rare official collector brochure for the Nautilus 40th anniversary edition, featuring exclusive photography and the full history of this iconic Gerald Genta design.' },
-    { bk:'richard-mille', bl:'Richard Mille', title:'RM 035 Original Instruction Manual', price:'€110.00', type:'Instruction Manual', images:[], sold:true,
+    { bk:'richard-mille', bl:'Richard Mille', title:'RM 035 Original Instruction Manual', price:'€110.00', type:'Instruction Manual', images:[], loc:'other', locLabel:'Other', sold:true,
       desc:'Original instruction manual for the RM 035, detailing the calibre RMUL3 movement, maintenance schedule and strap adjustment procedures.' }
 ];
 
@@ -581,6 +588,10 @@ function stripHtml(html) {
     return html.replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+const COUNTRY_NAMES = new Intl.DisplayNames(['en'], { type: 'region' });
+function countryName(code) {
+    try { return COUNTRY_NAMES.of(code); } catch(_) { return code; }
+}
 function mapItem(item) {
     const apiBrand = (item.brand || '').trim();
     const brand = apiBrand ? matchKnownBrand(apiBrand) : detectBrand(item.title);
@@ -592,6 +603,8 @@ function mapItem(item) {
         type:   translateCondition(item.condition),
         images: [item.image?.imageUrl, ...(item.additionalImages || []).map(x => x.imageUrl)].filter(Boolean),
         desc:   stripHtml(item.shortDescription || item.description || ''),
+        loc:      item.country || 'other',
+        locLabel: item.country ? countryName(item.country) : 'Other',
         url:    item.itemWebUrl,
         itemId: item.itemId,
         sold:   item.sellingState === 'ENDED' || item.sold === true
@@ -620,6 +633,7 @@ function watchSVG(s) {
 /* ── State ──────────────────────────────────────────────────── */
 let ALL = [];
 let currentFilter = 'all';
+let currentLocation = 'all';
 let currentSort   = 'default';
 let currentView   = 'cards';
 try { currentView = sessionStorage.getItem('trephemera-view') || 'cards'; } catch(e) {}
@@ -770,9 +784,9 @@ function updateView() {
 
     setTimeout(() => {
         let filtered = ALL.filter(it => {
-            const brandMatch = currentFilter === 'all' || it.bk === currentFilter;
-            if (currentSort === 'sold-only') return brandMatch && it.sold;
-            return brandMatch;
+            return (currentFilter === 'all' || it.bk === currentFilter)
+                && (currentLocation === 'all' || it.loc === currentLocation)
+                && (currentSort !== 'sold-only' || it.sold);
         });
 
         if (currentSort !== 'sold-only') {
@@ -795,35 +809,37 @@ function updateView() {
     }, 180);
 }
 
-function buildDropdowns(items) {
-    const select     = document.getElementById('filter-select');
-    const sortSelect = document.getElementById('sort-select');
-    const map = new Map();
-
+function buildDropdowns() {
+    fillFilters();
+    document.getElementById('filter-select').addEventListener('change', e => { currentFilter = e.target.value; fillFilters(); updateView(); });
+    document.getElementById('location-select').addEventListener('change', e => { currentLocation = e.target.value; fillFilters(); updateView(); });
+    document.getElementById('sort-select').addEventListener('change', e => { currentSort = e.target.value; updateView(); });
+}
+// Each filter counts what is left after the other one, and always keeps its own choice.
+function fillFilters() {
+    fillSelect('filter-select', 'All Brands', currentFilter,
+        ALL.filter(it => currentLocation === 'all' || it.loc === currentLocation), it => [it.bk, it.bl], byLabel);
+    fillSelect('location-select', 'All Locations', currentLocation,
+        ALL.filter(it => currentFilter === 'all' || it.bk === currentFilter), it => [it.loc, it.locLabel], byCount);
+}
+const byLabel = (a, b) => a.label.localeCompare(b.label);
+const byCount = (a, b) => b.count - a.count || byLabel(a, b);
+function fillSelect(id, allLabel, chosen, items, read, order) {
+    const groups = new Map();
+    if (chosen !== 'all') {
+        const [key, label] = read(ALL.find(it => read(it)[0] === chosen));
+        groups.set(key, { key, label, count: 0 });
+    }
     items.forEach(it => {
-        if (!map.has(it.bk)) map.set(it.bk, { label:it.bl, n:0 });
-        map.get(it.bk).n++;
+        const [key, label] = read(it);
+        if (!groups.has(key)) groups.set(key, { key, label, count: 0 });
+        groups.get(key).count++;
     });
-
-    const sorted = [...map.entries()].sort((a, b) => {
-        if (a[0] === 'other') return 1;
-        if (b[0] === 'other') return -1;
-        return a[1].label.localeCompare(b[1].label);
-    });
-
-    const options = [
-        { key:'all', label:'All Brands', count:items.length },
-        ...sorted.map(([k, v]) => ({ key:k, label:v.label, count:v.n }))
-    ];
-
-    select.innerHTML = options.map(o =>
-        `<option value="${esc(o.key)}">${esc(o.label)} (${o.count})</option>`
-    ).join('');
-
-    select.value = currentFilter;
-    select.addEventListener('change', e => { currentFilter = e.target.value; updateView(); });
-
-    sortSelect.addEventListener('change', e => { currentSort = e.target.value; updateView(); });
+    const sorted = [...groups.values()].sort((a, b) => (a.key === 'other') - (b.key === 'other') || order(a, b));
+    const select = document.getElementById(id);
+    select.innerHTML = [{ key: 'all', label: allLabel, count: items.length }, ...sorted]
+        .map(o => `<option value="${esc(o.key)}">${esc(o.label)} (${o.count})</option>`).join('');
+    select.value = chosen;
 }
 
 /* ── Gallery ────────────────────────────────────────────────── */
@@ -983,7 +999,8 @@ function openModal(idx) {
 
     document.getElementById('modal-meta').innerHTML = `
         <div class="meta-item"><span class="meta-label">Status / Price</span>${priceEl}</div>
-        <div class="meta-item"><span class="meta-label">Condition</span><span class="meta-val">${esc(it.type||'See Listing')}</span></div>`;
+        <div class="meta-item"><span class="meta-label">Condition</span><span class="meta-val">${esc(it.type||'See Listing')}</span></div>
+        ${it.loc && it.loc !== 'other' ? `<div class="meta-item"><span class="meta-label">Location</span><span class="meta-val">${esc(it.locLabel)}</span></div>` : ''}`;
 
     document.getElementById('desc-body').innerHTML =
         esc(it.desc) || '<span style="color:var(--muted);font-style:italic;font-size:0.9em;">Loading description…</span>';
@@ -1059,12 +1076,12 @@ renderSkeleton();
 fetchItems()
     .then(items => {
         ALL = items.length > 0 ? items : DATA;
-        buildDropdowns(ALL);
+        buildDropdowns();
         updateView();
     })
     .catch(() => {
         ALL = DATA;
-        buildDropdowns(ALL);
+        buildDropdowns();
         updateView();
     });
 </script>

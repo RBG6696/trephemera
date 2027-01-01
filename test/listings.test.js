@@ -4,11 +4,12 @@ const assert = require('node:assert');
 const Module = require('node:module');
 
 const store = new Map(), sets = new Map();
-let copies = 0;
+let copies = 0, background = [];
 class Redis {
     async smembers(k) { return [...(sets.get(k) || [])]; }
     async mget(...k) { return k.map(x => store.get(x) ?? null); }
     async get(k) { return store.get(k) ?? null; }
+    async set(k, v, o) { if (o?.nx && store.has(k)) return null; store.set(k, v); return 'OK'; }
     pipeline() {
         return {
             set: (k, v) => store.set(k, v),
@@ -21,6 +22,7 @@ const load = Module._load;
 Module._load = function (name, ...rest) {
     if (name === '@upstash/redis') return { Redis };
     if (name === '@vercel/blob') return { put: async (p) => { copies++; return { url: `https://x.public.blob.vercel-storage.com/${p}` }; } };
+    if (name === '@vercel/functions') return { waitUntil: (p) => background.push(p) };
     return load.call(this, name, ...rest);
 };
 Object.assign(process.env, {
@@ -77,12 +79,19 @@ global.fetch = async (url, opts = {}) => {
     return resp('img');
 };
 const handler = require('../api/ebay-listings.js');
+// Makes the stored list old enough to be rebuilt by the next visit.
+function age(ms = 16 * 60000) {
+    store.get('list:v1:development').at -= ms;
+    store.delete('list:v1:development:lock');
+}
 async function get(query = '') {
     const headers = {};
     let body;
     const res = { setHeader: (k, v) => { headers[k] = v; }, end: (b) => { body = b; } };
     await handler({ url: '/api/ebay-listings' + query, method: 'GET' }, res);
-    return { status: res.statusCode, headers, body, json: JSON.parse(body) };
+    const callsBefore = world.calls.length;
+    await Promise.all(background.splice(0));
+    return { status: res.statusCode, headers, body, json: JSON.parse(body), callsBefore };
 }
 
 const many = (n, from, over) => Array.from({ length: n }, (_, i) => ({ id: String(from + i), title: `Watch part ${from + i}`, price: '99.99', photos: 20, ...over }));
@@ -109,7 +118,7 @@ test('shows both accounts in full, each item once, in its own currency', async (
     assert.equal(new Set(json.map(i => i.itemId)).size, json.length);
     assert.equal(json.filter(i => i.price.currency === 'USD').length, 897);
     assert.ok(Buffer.byteLength(body) < 4500000, `${body.length} bytes`);
-    assert.match(headers['Cache-Control'], /s-maxage=900/);
+    assert.match(headers['Cache-Control'], /s-maxage=300/);
 });
 test('a moved listing shows once, newest first, and never as sold', async () => {
     reset();
@@ -138,27 +147,57 @@ test('works from the public search alone, before the new token is set', async ()
     const { json, headers } = await get();
     process.env.EBAY_NEW_USER_REFRESH_TOKEN = 'new';
     assert.equal(json.length, 218 + 895 + 1);
-    assert.match(headers['Cache-Control'], /s-maxage=900/);
+    assert.match(headers['Cache-Control'], /s-maxage=300/);
 });
 test('if eBay half fails, shows what there is and retries soon', async () => {
     reset({ tradingFails: 'evintagewatches4u' });
     const { json, headers } = await get();
     assert.equal(json.length, 218 + 896);
-    assert.match(headers['Cache-Control'], /s-maxage=300/);
+    assert.match(headers['Cache-Control'], /s-maxage=30,/);
 });
 test('real sales are kept, photos copied once, and the live site is not touched', async () => {
     const sale = (id, cur) => ({ id, title: `Sold ${id}`, price: '10.00', cur, country: 'LB' });
     const sales = many(30, 7000, { cur: 'USD', country: 'LB' });
     reset({ sold: { evintagewatches4u: sales, trephemera: [sale('8000', 'EUR')] } });
-    world.details = Object.fromEntries([...sales, sale('8000', 'EUR')].map(i => [i.id, i]));
-    for (let i = 0; i < 3; i++) assert.equal((await get()).json.filter(x => x.sold).length, 31);
+    world.details = Object.fromEntries([options, ...sales, sale('8000', 'EUR')].map(i => [i.id, i]));
+    for (let i = 0; i < 6; i++) { assert.equal((await get()).json.filter(x => x.sold).length, 31); age(); }
     const before = copies;
     world.calls = [];
     await get();
     assert.equal(copies, before);
-    assert.equal(world.calls.filter(c => c.includes('legacy_item_id')).length, 1); // the options listing, not in search
+    assert.equal(world.calls.filter(c => c.includes('legacy_item_id')).length, 0);
     assert.deepEqual([...sets.get('sold:index')], ['v1|8000|0']);
     // Sold items stay after eBay forgets them.
     world.sold = { evintagewatches4u: [], trephemera: [] };
+    age(); await get();
     assert.equal((await get()).json.filter(x => x.sold).length, 31);
+});
+test('every visit after the first is answered from the stored list', async () => {
+    reset();
+    await get();
+    world.calls = [];
+    const fresh = await get();
+    assert.equal(fresh.json.length, 1115);
+    assert.equal(world.calls.length, 0);
+    // Old list: the visitor still doesn't wait, and the next one sees the change.
+    world.active.evintagewatches4u = world.active.evintagewatches4u.slice(1);
+    age();
+    assert.equal((await get()).json.length, 1115);
+    assert.equal((await get()).json.length, 1114);
+    assert.ok(Buffer.byteLength(JSON.stringify(store.get('list:v1:development'))) < 1000000);
+});
+test('a failed refresh keeps the last complete list', async () => {
+    reset();
+    await get(); age();
+    world.tradingFails = 'evintagewatches4u'; world.searchFails = 'evintagewatches4u';
+    await get();
+    assert.equal((await get()).json.length, 1115);
+});
+test('gives the location, and only the newest items to the home page', async () => {
+    reset();
+    const { json } = await get('?limit=6');
+    assert.equal(json.length, 6);
+    assert.equal(json[0].country, 'BE');
+    const all = (await get()).json;
+    assert.deepEqual([...new Set(all.map(i => i.country))].sort(), ['BE', 'LB']);
 });
